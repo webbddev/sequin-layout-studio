@@ -2,5 +2,5 @@
   "name": "Пайетка Студия — Генератор макетов для вышивки пайетками",
   "description": "Интерактивный редактор схем и расчёта материалов для вышивки и инкрустации пайетками (Opaline, Satinati, Metallizzati) в масштабе 1:1.",
   "requestFramePermissions": [],
-  "majorCapabilities": []
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

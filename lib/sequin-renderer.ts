@@ -1,5 +1,22 @@
-import { hexToRgb } from './sequin-palettes';
+import {
+  getMetallicToneStops,
+  hexToRgb,
+  mixHexColors,
+} from './sequin-palettes';
 import { CanvasConfig, SequinItem } from './sequin-types';
+
+function hashSequinShimmer(seq: SequinItem): number {
+  const s = seq.id;
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  const spatial = Math.sin(seq.xMm * 12.9898 + seq.yMm * 78.233) * 43758.5453;
+  const frac = spatial - Math.floor(spatial);
+  const idNorm = (h >>> 0) / 4294967295;
+  return (idNorm * 0.65 + frac * 0.35) * 2 - 1; // -1..1
+}
 
 function adjustColor(hex: string, amount: number): string {
   const { r, g, b } = hexToRgb(hex);
@@ -28,28 +45,48 @@ export function drawSequin(
 
   if (viewMode === 'schematic') {
     ctx.save();
-    ctx.globalAlpha = Math.max(0.45, seq.opacity);
+    // Subtle transparent center so printed reference photo remains crisp underneath
+    ctx.globalAlpha = Math.max(0.2, Math.min(1, seq.opacity + 0.15));
     ctx.beginPath();
     ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    ctx.fillStyle = rgbaColor(seq.colorHex, 0.22);
+    ctx.fillStyle = rgbaColor(seq.colorHex, 0.12);
     ctx.fill();
-    ctx.lineWidth = Math.max(0.8, r * 0.1);
+
+    // Outer high-contrast casing stroke so pale/white circles stay legible on bright petals
+    ctx.lineWidth = Math.max(1.2, r * 0.16);
+    ctx.strokeStyle = 'rgba(17, 19, 24, 0.65)';
+    ctx.stroke();
+
+    // Inner color-coded ring
+    ctx.lineWidth = Math.max(0.75, r * 0.1);
     ctx.strokeStyle = seq.colorHex;
     ctx.stroke();
 
-    // Center needle hole
+    // Center needle puncture dot with white halo + dark core (visible on any fabric tone)
+    const dotR = Math.max(1.1, r * 0.16);
     ctx.beginPath();
-    ctx.arc(cx, cy, Math.max(0.9, r * 0.15), 0, Math.PI * 2);
+    ctx.arc(cx, cy, dotR * 1.35, 0, Math.PI * 2);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
+    ctx.fill();
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, dotR, 0, Math.PI * 2);
     ctx.fillStyle = '#111318';
     ctx.fill();
 
-    // Diameter number if large enough on screen
-    if (r >= 9) {
-      ctx.fillStyle = '#111318';
-      ctx.font = `600 ${Math.round(r * 0.55)}px sans-serif`;
+    // Millimeter diameter label legible on fabric print
+    const badgeText = String(seq.diameterMm);
+    if (r >= 6.2) {
+      const fontSize = Math.max(7, Math.round(r * (badgeText.length > 1 ? 0.56 : 0.68)));
+      const textY = cy + r * 0.48;
+      ctx.font = `700 ${fontSize}px sans-serif`;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(String(seq.diameterMm), cx, cy + r * 0.45);
+      ctx.lineWidth = Math.max(2, fontSize * 0.28);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+      ctx.strokeText(badgeText, cx, textY);
+      ctx.fillStyle = '#111318';
+      ctx.fillText(badgeText, cx, textY);
     }
     ctx.restore();
     return;
@@ -72,8 +109,10 @@ export function drawSequin(
   ctx.restore();
 
   // 2. Main sequin disc by series finish
-  const effectiveAlpha =
-    seq.series === 'opaline' ? Math.max(0.15, seq.opacity * 0.82) : seq.opacity;
+  const effectiveAlpha = Math.max(
+    0.01,
+    seq.series === 'opaline' ? seq.opacity * 0.82 : seq.opacity
+  );
   ctx.globalAlpha = effectiveAlpha;
 
   ctx.beginPath();
@@ -119,8 +158,84 @@ export function drawSequin(
     ctx.lineWidth = Math.max(0.5, r * 0.06);
     ctx.strokeStyle = adjustColor(seq.colorHex, -42);
     ctx.stroke();
+  } else if (seq.series === 'metallizzati') {
+    // Metallizzati 2005: intense bright lacquer on a mirror silver polyester base + shimmer ("переливание")
+    const stops = getMetallicToneStops(seq.colorHex);
+    const phase = hashSequinShimmer(seq);
+    const tiltAngle = lightRad + seq.rotation * 0.45 + phase * 0.44;
+    const flare =
+      0.5 + 0.5 * Math.cos(seq.rotation * 0.9 + phase * 2.2 + lightRad * 1.35);
+
+    const tx = Math.cos(tiltAngle);
+    const ty = Math.sin(tiltAngle);
+    const dx = tx * r;
+    const dy = ty * r;
+
+    // 1) Mirror silver-polyester base filtered through intense colored lacquer
+    const grad = ctx.createLinearGradient(cx - dx, cy - dy, cx + dx, cy + dy);
+    grad.addColorStop(0, stops.deep);
+    grad.addColorStop(0.24, stops.rich);
+    grad.addColorStop(0.46, stops.vivid);
+    grad.addColorStop(
+      0.66,
+      mixHexColors(stops.glint, stops.silverPeak, 0.25 + flare * 0.55)
+    );
+    grad.addColorStop(0.84, flare > 0.42 ? stops.silverPeak : stops.glint);
+    grad.addColorStop(1, stops.vivid);
+    ctx.fillStyle = grad;
+    ctx.fill();
+
+    // 2) Anisotropic radial sheen across the cupped surface (matches physical silver-base foil reflection)
+    if (r >= 2.0) {
+      const sheenX = cx + tx * r * 0.34;
+      const sheenY = cy + ty * r * 0.34;
+      const sheenGrad = ctx.createRadialGradient(
+        sheenX,
+        sheenY,
+        r * 0.04,
+        cx,
+        cy,
+        r * 1.05
+      );
+      sheenGrad.addColorStop(
+        0,
+        `rgba(255, 255, 255, ${(0.34 + flare * 0.38).toFixed(2)})`
+      );
+      sheenGrad.addColorStop(
+        0.38,
+        `rgba(255, 255, 255, ${(0.1 + flare * 0.14).toFixed(2)})`
+      );
+      sheenGrad.addColorStop(1, 'rgba(255, 255, 255, 0)');
+      ctx.fillStyle = sheenGrad;
+      ctx.fill();
+    }
+
+    // 3) Secondary opposite bevel glint on larger discs for genuine foil iridescence
+    if (r >= 4.0 && flare > 0.32) {
+      ctx.beginPath();
+      ctx.arc(
+        cx - tx * r * 0.46,
+        cy - ty * r * 0.46,
+        r * 0.26,
+        0,
+        Math.PI * 2
+      );
+      ctx.fillStyle = rgbaColor(stops.silverPeak, 0.16 + flare * 0.22);
+      ctx.fill();
+    }
+
+    // 4) Punched silver-polyester bevel rim (lit mirror edge -> deep lacquer shadow edge)
+    const rimGrad = ctx.createLinearGradient(cx - dx, cy - dy, cx + dx, cy + dy);
+    rimGrad.addColorStop(0, stops.deep);
+    rimGrad.addColorStop(0.55, stops.glint);
+    rimGrad.addColorStop(1, stops.silverPeak);
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.lineWidth = Math.max(0.65, r * 0.085);
+    ctx.strokeStyle = rimGrad;
+    ctx.stroke();
   } else {
-    // Metallizzati (and custom): high-contrast specular reflection
+    // Custom: standard specular reflection
     const angle = lightRad + seq.rotation * 0.35;
     const dx = Math.cos(angle) * r;
     const dy = Math.sin(angle) * r;
@@ -134,14 +249,13 @@ export function drawSequin(
     ctx.fillStyle = grad;
     ctx.fill();
 
-    // Crisp metallic bevel rim
     ctx.lineWidth = Math.max(0.6, r * 0.08);
     ctx.strokeStyle = adjustColor(seq.colorHex, 45);
     ctx.stroke();
   }
 
-  // 3. Subtle specular highlight crescent for 3D cup depth
-  if (r >= 2.5 && seq.series !== 'satinati') {
+  // 3. Subtle specular highlight crescent for 3D cup depth (Opaline / Custom)
+  if (r >= 2.5 && (seq.series === 'opaline' || seq.series === 'custom')) {
     ctx.beginPath();
     ctx.arc(
       cx + lx * r * 0.32,
@@ -151,25 +265,34 @@ export function drawSequin(
       Math.PI * 2
     );
     ctx.fillStyle =
-      seq.series === 'metallizzati'
+      seq.series === 'custom'
         ? 'rgba(255, 255, 255, 0.55)'
         : 'rgba(255, 255, 255, 0.38)';
     ctx.fill();
   }
 
-  // 4. Central sewing hole
+  // 4. Central sewing hole (exposed silver-polyester bevel for Metallizzati)
   const holeR = Math.max(0.8, r * 0.16);
-  ctx.globalAlpha = 0.85;
+  ctx.globalAlpha = Math.min(0.85, Math.max(0.01, seq.opacity * 0.85));
   ctx.beginPath();
   ctx.arc(cx, cy, holeR, 0, Math.PI * 2);
-  ctx.fillStyle = 'rgba(15, 17, 22, 0.62)';
+  ctx.fillStyle =
+    seq.series === 'metallizzati'
+      ? 'rgba(15, 17, 22, 0.65)'
+      : 'rgba(15, 17, 22, 0.62)';
   ctx.fill();
 
-  if (r >= 3.5) {
+  if (seq.series === 'metallizzati' ? r >= 3.2 : r >= 3.5) {
     ctx.beginPath();
     ctx.arc(cx, cy, holeR, 0, Math.PI * 2);
-    ctx.lineWidth = Math.max(0.4, r * 0.04);
-    ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+    ctx.lineWidth = Math.max(
+      seq.series === 'metallizzati' ? 0.45 : 0.4,
+      r * (seq.series === 'metallizzati' ? 0.045 : 0.04)
+    );
+    ctx.strokeStyle =
+      seq.series === 'metallizzati'
+        ? 'rgba(255, 255, 255, 0.72)'
+        : 'rgba(255, 255, 255, 0.45)';
     ctx.stroke();
   }
 

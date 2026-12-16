@@ -104,9 +104,10 @@ export function resolveSequinColor(params: {
   imageScale?: number;
   autoColorMode: AutoColorMode;
   activeSeries: SequinSeries;
+  activeColorCode?: string;
   activeColorHex: string;
   activeColorName: string;
-}): { series: SequinSeries; colorHex: string; colorName: string } {
+}): { series: SequinSeries; colorCode?: string; colorHex: string; colorName: string } {
   const {
     xMm,
     yMm,
@@ -118,12 +119,18 @@ export function resolveSequinColor(params: {
     imageScale = 1,
     autoColorMode,
     activeSeries,
+    activeColorCode,
     activeColorHex,
     activeColorName,
   } = params;
 
   if (autoColorMode === 'off' || !imageData) {
-    return { series: activeSeries, colorHex: activeColorHex, colorName: activeColorName };
+    return {
+      series: activeSeries,
+      colorCode: activeColorCode,
+      colorHex: activeColorHex,
+      colorName: activeColorName,
+    };
   }
 
   const sampled = sampleImageRgb(
@@ -137,13 +144,19 @@ export function resolveSequinColor(params: {
     imageScale
   );
   if (!sampled || sampled.a < 20) {
-    return { series: activeSeries, colorHex: activeColorHex, colorName: activeColorName };
+    return {
+      series: activeSeries,
+      colorCode: activeColorCode,
+      colorHex: activeColorHex,
+      colorName: activeColorName,
+    };
   }
 
   if (autoColorMode === 'exact-pixel') {
     const hex = rgbToHex(sampled.r, sampled.g, sampled.b);
     return {
       series: activeSeries,
+      colorCode: undefined,
       colorHex: hex,
       colorName: `Оттенок ${hex}`,
     };
@@ -153,6 +166,7 @@ export function resolveSequinColor(params: {
     const match = findNearestPaletteColor(sampled.r, sampled.g, sampled.b, activeSeries);
     return {
       series: match.series,
+      colorCode: match.code,
       colorHex: match.hex,
       colorName: match.name,
     };
@@ -161,6 +175,7 @@ export function resolveSequinColor(params: {
   const matchAll = findNearestPaletteColor(sampled.r, sampled.g, sampled.b);
   return {
     series: matchAll.series,
+    colorCode: matchAll.code,
     colorHex: matchAll.hex,
     colorName: matchAll.name,
   };
@@ -184,6 +199,7 @@ export function packMixPolygon(params: {
   imageScale?: number;
   autoColorMode: AutoColorMode;
   activeSeries: SequinSeries;
+  activeColorCode?: string;
   activeColorHex: string;
   activeColorName: string;
   colorOpacity: number;
@@ -201,6 +217,7 @@ export function packMixPolygon(params: {
     imageScale = 1,
     autoColorMode,
     activeSeries,
+    activeColorCode,
     activeColorHex,
     activeColorName,
     colorOpacity,
@@ -271,6 +288,7 @@ export function packMixPolygon(params: {
           imageScale,
           autoColorMode,
           activeSeries,
+          activeColorCode,
           activeColorHex,
           activeColorName,
         });
@@ -281,6 +299,7 @@ export function packMixPolygon(params: {
           yMm: jy,
           diameterMm: d,
           series: resolved.series,
+          colorCode: resolved.colorCode,
           colorHex: resolved.colorHex,
           colorName: resolved.colorName,
           opacity: colorOpacity,
@@ -316,6 +335,7 @@ export function packMixBrushCluster(params: {
   imageScale?: number;
   autoColorMode: AutoColorMode;
   activeSeries: SequinSeries;
+  activeColorCode?: string;
   activeColorHex: string;
   activeColorName: string;
   colorOpacity: number;

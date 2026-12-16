@@ -1,14 +1,26 @@
 'use client';
 
-import React from 'react';
-import { Upload, Sun, Eye, Grid, Trash2 } from 'lucide-react';
-import { getSeriesDisplayName } from '@/lib/sequin-palettes';
+import React, { useState } from 'react';
+import {
+  Upload,
+  Sun,
+  Eye,
+  Grid,
+  Trash2,
+  Search,
+  Wand2,
+  FolderOpen,
+  Ruler,
+  Scaling,
+} from 'lucide-react';
+import { getSeriesDisplayName, getSwatchBackground } from '@/lib/sequin-palettes';
 import { STARTER_TEMPLATES } from '@/lib/starter-templates';
 import {
   BomSummary,
   CanvasConfig,
   CostSettings,
   SequinDiameter,
+  SerializedProject,
 } from '@/lib/sequin-types';
 
 interface SpecSidebarProps {
@@ -18,9 +30,19 @@ interface SpecSidebarProps {
   onChangeCostSettings: (patch: Partial<CostSettings>) => void;
   bom: BomSummary;
   aspectRatio: number;
+  sequinsCount: number;
+  hasImage: boolean;
+  scaleIncludeSequins: boolean;
+  onChangeScaleIncludeSequins: (include: boolean) => void;
+  onScaleProject: (factor: number, includeSequins: boolean) => void;
+  onStartPhotoCalibration: () => void;
+  isCalibratingPhoto: boolean;
   onUploadImage: (file: File) => void;
+  onOpenStockPhotos: () => void;
+  onOpenAiAutoFill: () => void;
   onSelectTemplate: (templateId: string) => void;
   onClearSequins: () => void;
+  onImportProject: (project: SerializedProject) => void;
 }
 
 const CLOTH_PRESETS = [
@@ -38,38 +60,131 @@ export default function SpecSidebar({
   onChangeCostSettings,
   bom,
   aspectRatio,
+  sequinsCount,
+  hasImage,
+  scaleIncludeSequins,
+  onChangeScaleIncludeSequins,
+  onScaleProject,
+  onStartPhotoCalibration,
+  isCalibratingPhoto,
   onUploadImage,
+  onOpenStockPhotos,
+  onOpenAiAutoFill,
   onSelectTemplate,
   onClearSequins,
+  onImportProject,
 }: SpecSidebarProps) {
-  const handleWidthMmChange = (val: number) => {
-    const w = Math.max(20, Math.min(800, val || 20));
-    onChangeConfig({
-      physicalWidthMm: w,
-      physicalHeightMm: Math.round((w / aspectRatio) * 10) / 10,
-    });
+  const [jsonImportError, setJsonImportError] = useState<string | null>(null);
+  const [widthEditingVal, setWidthEditingVal] = useState<string | null>(null);
+  const [scalePercentVal, setScalePercentVal] = useState<string>('150');
+
+  const handleJsonFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setJsonImportError(null);
+    const reader = new FileReader();
+    reader.onload = () => {
+      try {
+        const parsed = JSON.parse(String(reader.result)) as SerializedProject;
+        if (parsed && Array.isArray(parsed.sequins) && parsed.canvasConfig) {
+          onImportProject(parsed);
+        } else {
+          setJsonImportError('Некорректный формат файла проекта.');
+        }
+      } catch {
+        setJsonImportError('Не удалось прочитать JSON-файл.');
+      }
+    };
+    reader.readAsText(file);
+    e.target.value = '';
   };
+
+  const commitWidthMm = (rawStr: string) => {
+    const parsed = parseFloat(rawStr.replace(',', '.'));
+    setWidthEditingVal(null);
+    if (!Number.isFinite(parsed) || parsed <= 0) return;
+    const minW = Math.max(20, Math.ceil(20 * aspectRatio));
+    const maxW = Math.min(800, Math.floor(800 * aspectRatio * 10) / 10);
+    const clampedW = Math.max(minW, Math.min(maxW, parsed));
+    const factor = clampedW / Math.max(1, config.physicalWidthMm);
+    if (Math.abs(factor - 1) >= 1e-4) {
+      onScaleProject(factor, scaleIncludeSequins);
+    }
+  };
+
+  const parsedScalePct = parseFloat(scalePercentVal.replace(',', '.'));
+  const rawScaleFactor =
+    Number.isFinite(parsedScalePct) && parsedScalePct > 0 ? parsedScalePct / 100 : 1;
+  const minScaleFactor = Math.max(
+    20 / Math.max(1, config.physicalWidthMm),
+    20 / Math.max(1, config.physicalHeightMm)
+  );
+  const maxScaleFactor = Math.min(
+    800 / Math.max(1, config.physicalWidthMm),
+    800 / Math.max(1, config.physicalHeightMm)
+  );
+  const effectiveScaleFactor = Math.max(
+    minScaleFactor,
+    Math.min(maxScaleFactor, rawScaleFactor)
+  );
+  const previewScaledW = Math.round(config.physicalWidthMm * effectiveScaleFactor * 10) / 10;
+  const previewScaledH = Math.round(config.physicalHeightMm * effectiveScaleFactor * 10) / 10;
+  const isScaleClamped =
+    Math.abs(effectiveScaleFactor - rawScaleFactor) > 0.01 &&
+    Number.isFinite(parsedScalePct) &&
+    parsedScalePct > 0;
 
   return (
     <div className="flex flex-col divide-y divide-white/10 text-sm">
       {/* Photo Underlay & Physical Scale */}
       <section className="p-4 space-y-3.5">
-        <div className="flex items-center justify-between">
+        <div className="space-y-2">
           <h2 className="text-xs font-semibold text-[#9AA3B2]">Подложка и масштаб</h2>
-          <label className="cursor-pointer inline-flex items-center gap-1.5 text-xs font-medium text-[#E2B86B] hover:underline">
-            <Upload className="w-3.5 h-3.5" />
-            <span>Загрузить фото</span>
+          <div className="grid grid-cols-2 gap-1.5">
+            <label className="cursor-pointer min-h-[36px] px-2.5 rounded-lg bg-[#222630] hover:bg-[#2A2F3C] border border-white/10 flex items-center justify-center gap-1.5 text-xs font-medium text-[#E2B86B] transition-colors">
+              <Upload className="w-3.5 h-3.5 shrink-0" />
+              <span className="truncate">С устройства</span>
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) onUploadImage(file);
+                  e.target.value = '';
+                }}
+                className="hidden"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={onOpenStockPhotos}
+              className="min-h-[36px] px-2.5 rounded-lg bg-[#222630] hover:bg-[#2A2F3C] border border-white/10 flex items-center justify-center gap-1.5 text-xs font-medium text-[#CBD2DE] hover:text-white transition-colors"
+            >
+              <Search className="w-3.5 h-3.5 text-[#E2B86B] shrink-0" />
+              <span className="truncate">Фотосток</span>
+            </button>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenAiAutoFill}
+            className="w-full min-h-[38px] px-3 rounded-lg bg-[#E2B86B]/15 hover:bg-[#E2B86B]/25 border border-[#E2B86B]/45 flex items-center justify-center gap-2 text-xs font-semibold text-[#E2B86B] transition-colors"
+          >
+            <Wand2 className="w-3.5 h-3.5 shrink-0" />
+            <span>ИИ-автозаполнение схемы</span>
+          </button>
+          <label className="cursor-pointer w-full min-h-[36px] px-3 rounded-lg bg-[#222630] hover:bg-[#2A2F3C] border border-white/10 flex items-center justify-center gap-2 text-xs font-medium text-[#CBD2DE] hover:text-white transition-colors">
+            <FolderOpen className="w-3.5 h-3.5 text-[#E2B86B] shrink-0" />
+            <span>Загрузить проект (.json)</span>
             <input
               type="file"
-              accept="image/png,image/jpeg,image/webp"
-              onChange={(e) => {
-                const file = e.target.files?.[0];
-                if (file) onUploadImage(file);
-                e.target.value = '';
-              }}
+              accept="application/json,.json"
+              onChange={handleJsonFileChange}
               className="hidden"
             />
           </label>
+          {jsonImportError && (
+            <p className="text-[11px] text-rose-400">{jsonImportError}</p>
+          )}
         </div>
 
         {/* Starter templates quick switch */}
@@ -96,8 +211,24 @@ export default function SpecSidebar({
               type="number"
               min={20}
               max={800}
-              value={Math.round(config.physicalWidthMm)}
-              onChange={(e) => handleWidthMmChange(Number(e.target.value))}
+              value={widthEditingVal ?? Math.round(config.physicalWidthMm)}
+              onFocus={(e) => {
+                setWidthEditingVal(String(Math.round(config.physicalWidthMm)));
+                e.currentTarget.select();
+              }}
+              onChange={(e) => setWidthEditingVal(e.target.value)}
+              onBlur={(e) => commitWidthMm(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitWidthMm(e.currentTarget.value);
+                  e.currentTarget.blur();
+                } else if (e.key === 'Escape') {
+                  e.stopPropagation();
+                  setWidthEditingVal(null);
+                  e.currentTarget.blur();
+                }
+              }}
               className="w-full min-h-[38px] rounded-lg bg-[#222630] border border-white/10 px-2.5 font-mono tabular-nums text-xs text-white focus:outline-none focus:border-[#E2B86B]"
             />
           </div>
@@ -108,6 +239,137 @@ export default function SpecSidebar({
             <div className="min-h-[38px] rounded-lg bg-[#1C2029] border border-white/5 px-2.5 flex items-center font-mono tabular-nums text-xs text-[#9AA3B2]">
               {Math.round(config.physicalHeightMm)} мм
             </div>
+          </div>
+        </div>
+
+        {/* Scale & 4 mm Photo Calibration */}
+        <div className="space-y-2.5 pt-2 border-t border-white/10">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-[#9AA3B2] flex items-center gap-1.5">
+              <Scaling className="w-3.5 h-3.5 text-[#E2B86B]" />
+              <span>Масштаб подложки и схемы</span>
+            </span>
+          </div>
+
+          {/* Scope selector: underlay only vs entire scheme */}
+          <div className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#222630]">
+            <button
+              type="button"
+              onClick={() => onChangeScaleIncludeSequins(false)}
+              title="Масштабировать только фото-подложку и границы макета в мм"
+              className={`min-h-[34px] px-2 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap truncate ${
+                !scaleIncludeSequins
+                  ? 'bg-[#E2B86B] text-[#111318] font-semibold'
+                  : 'text-[#CBD2DE] hover:text-white'
+              }`}
+            >
+              Фото и макет
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeScaleIncludeSequins(true)}
+              title={
+                sequinsCount > 0
+                  ? `Пропорционально сместить все ${sequinsCount} пайеток вместе с фото и листом`
+                  : 'Масштабировать фото, лист и будущие/существующие пайетки'
+              }
+              className={`min-h-[34px] px-2 rounded-md text-[11px] font-medium transition-colors whitespace-nowrap truncate ${
+                scaleIncludeSequins
+                  ? 'bg-[#E2B86B] text-[#111318] font-semibold'
+                  : 'text-[#CBD2DE] hover:text-white'
+              }`}
+            >
+              Вся схема{sequinsCount > 0 ? ` (${sequinsCount})` : ''}
+            </button>
+          </div>
+
+          {/* 4 mm Photo Sample Calibration trigger */}
+          <button
+            type="button"
+            disabled={!hasImage}
+            onClick={onStartPhotoCalibration}
+            title="Отметьте одну пайетку на фото, чтобы макет автоматически увеличился до 4 мм"
+            className={`w-full min-h-[38px] px-3 rounded-lg border flex items-center justify-center gap-2 text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-40 ${
+              isCalibratingPhoto
+                ? 'bg-[#E2B86B] border-[#E2B86B] text-[#111318]'
+                : 'bg-[#222630] hover:bg-[#2A2F3C] border-[#E2B86B]/40 text-[#E2B86B]'
+            }`}
+          >
+            <Ruler className="w-3.5 h-3.5 shrink-0" />
+            <span>
+              {isCalibratingPhoto
+                ? 'Идёт мерка на холсте...'
+                : 'Подогнать элемент под 4 мм'}
+            </span>
+          </button>
+
+          {/* Proportional scale presets + custom % */}
+          <div className="space-y-1.5">
+            <div className="grid grid-cols-4 gap-1">
+              {[0.75, 1.25, 1.5, 2].map((mult) => {
+                const clampedMult = Math.max(
+                  minScaleFactor,
+                  Math.min(maxScaleFactor, mult)
+                );
+                const disabled = Math.abs(clampedMult - 1) < 1e-3;
+                return (
+                  <button
+                    key={mult}
+                    type="button"
+                    disabled={disabled}
+                    onClick={() => onScaleProject(mult, scaleIncludeSequins)}
+                    title={`Масштабировать на ×${mult}`}
+                    className="min-h-[32px] rounded-md bg-[#222630] hover:bg-[#2C3240] text-[11px] font-mono tabular-nums text-[#CBD2DE] hover:text-white disabled:opacity-35 transition-colors"
+                  >
+                    ×{mult}
+                  </button>
+                );
+              })}
+            </div>
+
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (Number.isFinite(parsedScalePct) && parsedScalePct > 0) {
+                  onScaleProject(parsedScalePct / 100, scaleIncludeSequins);
+                }
+              }}
+              className="flex items-center gap-1.5"
+            >
+              <div className="flex items-center flex-1 min-w-0 rounded-lg bg-[#222630] border border-white/10 px-2.5 min-h-[36px] focus-within:border-[#E2B86B]">
+                <input
+                  type="number"
+                  min={15}
+                  max={1000}
+                  step={5}
+                  value={scalePercentVal}
+                  onChange={(e) => setScalePercentVal(e.target.value)}
+                  aria-label="Коэффициент масштаба в процентах"
+                  className="w-full bg-transparent font-mono tabular-nums text-xs text-white focus:outline-none [appearance:textfield] [&::-webkit-outer-spin-button]:appearance-none [&::-webkit-inner-spin-button]:appearance-none"
+                />
+                <span className="text-[11px] font-mono text-[#8E97A8] ml-1">%</span>
+              </div>
+              <button
+                type="submit"
+                disabled={
+                  !Number.isFinite(parsedScalePct) ||
+                  parsedScalePct <= 0 ||
+                  Math.abs(effectiveScaleFactor - 1) < 1e-3
+                }
+                className="min-h-[36px] px-3 rounded-lg bg-[#2A303D] hover:bg-[#343B4B] border border-white/10 text-xs font-medium text-[#F4F5F7] whitespace-nowrap shrink-0 disabled:opacity-40 transition-colors"
+              >
+                Применить
+              </button>
+            </form>
+
+            {Number.isFinite(parsedScalePct) &&
+              parsedScalePct > 0 &&
+              Math.abs(effectiveScaleFactor - 1) >= 1e-3 && (
+                <p className="text-[11px] font-mono tabular-nums text-[#8E97A8]">
+                  Будет: {Math.round(previewScaledW)} × {Math.round(previewScaledH)} мм
+                  {isScaleClamped ? ' · лимит 800 мм' : ''}
+                </p>
+              )}
           </div>
         </div>
 
@@ -301,10 +563,17 @@ export default function SpecSidebar({
                 <div className="flex items-center gap-2 min-w-0">
                   <span
                     className="w-3.5 h-3.5 rounded-full border border-white/30 shrink-0"
-                    style={{ backgroundColor: item.colorHex }}
+                    style={{ background: getSwatchBackground(item.colorHex, item.series) }}
                   />
                   <div className="min-w-0">
-                    <div className="text-[#E6E9EF] truncate">{item.colorName}</div>
+                    <div className="text-[#E6E9EF] truncate flex items-center gap-1.5">
+                      {item.colorCode && (
+                        <span className="font-mono text-[11px] font-semibold text-[#E2B86B] shrink-0">
+                          {item.colorCode}
+                        </span>
+                      )}
+                      <span className="truncate">{item.colorName}</span>
+                    </div>
                     <div className="text-[11px] text-[#8E97A8] truncate">
                       {getSeriesDisplayName(item.series)} · {item.diameterMm} мм
                     </div>

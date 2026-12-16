@@ -11,14 +11,32 @@ export default function createNextConfig(phase: string): NextConfig {
     typescript: {
       ignoreBuildErrors: false,
     },
-    // Allow access to remote image placeholder.
+    // Allow access to remote image hosts.
     images: {
       remotePatterns: [
         {
           protocol: 'https',
           hostname: 'picsum.photos',
           port: '',
-          pathname: '/**', // This allows any path under the hostname
+          pathname: '/**',
+        },
+        {
+          protocol: 'https',
+          hostname: 'images.pexels.com',
+          port: '',
+          pathname: '/**',
+        },
+        {
+          protocol: 'https',
+          hostname: 'images.unsplash.com',
+          port: '',
+          pathname: '/**',
+        },
+        {
+          protocol: 'https',
+          hostname: 'plus.unsplash.com',
+          port: '',
+          pathname: '/**',
         },
       ],
     },

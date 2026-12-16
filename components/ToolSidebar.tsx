@@ -10,8 +10,13 @@ import {
   Pipette,
   Layers,
   MousePointer,
+  Wand2,
+  Waypoints,
+  Orbit,
 } from 'lucide-react';
 import {
+  formatSequinColorLabel,
+  getSwatchBackground,
   SEQUIN_PALETTES,
   SERIES_INFO,
   getSeriesDisplayName,
@@ -31,11 +36,14 @@ interface ToolSidebarProps {
 
 const TOOLS: { id: ToolMode; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
   { id: 'line', label: 'Дорожка', icon: Spline },
+  { id: 'shape-arc', label: 'Ряд / Дуга', icon: Waypoints },
   { id: 'stamp', label: 'Штамп', icon: CircleDot },
   { id: 'mix-brush', label: 'Кисть-Микс', icon: Sparkles },
   { id: 'mix-lasso', label: 'Лассо-Микс', icon: Lasso },
+  { id: 'align-lasso', label: 'Выровнять', icon: Orbit },
+  { id: 'ai-region', label: 'Зона ИИ', icon: Wand2 },
   { id: 'select-move', label: 'Сдвиг пайетки', icon: MousePointer },
-  { id: 'eraser', label: 'Ластик', icon: Eraser },
+  { id: 'eraser', label: 'Ластик (D)', icon: Eraser },
   { id: 'eyedropper', label: 'Пипетка', icon: Pipette },
 ];
 
@@ -89,8 +97,44 @@ export default function ToolSidebar({ brush, onChangeBrush }: ToolSidebarProps) 
             );
           })}
         </div>
+        {brush.tool === 'align-lasso' && (
+          <div className="mt-2.5 grid grid-cols-2 gap-1 p-1 rounded-lg bg-[#222630]">
+            <button
+              type="button"
+              onClick={() => onChangeBrush({ alignSubMode: 'align' })}
+              className={`min-h-[34px] px-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                (brush.alignSubMode ?? 'align') === 'align'
+                  ? 'bg-[#313746] text-white'
+                  : 'text-[#9AA3B2] hover:text-white'
+              }`}
+            >
+              Выровнять
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeBrush({ alignSubMode: 'duplicate' })}
+              className={`min-h-[34px] px-2 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                brush.alignSubMode === 'duplicate'
+                  ? 'bg-[#313746] text-[#E2B86B]'
+                  : 'text-[#9AA3B2] hover:text-white'
+              }`}
+            >
+              Копия группы
+            </button>
+          </div>
+        )}
         <p className="mt-2 text-[11px] text-[#7D8594]">
-          На ПК: <span className="text-[#CBD2DE] font-mono">Alt + клик</span> по любой пайетке для быстрого выбора и сдвига.
+          {brush.tool === 'ai-region'
+            ? 'Обведите крупную область на холсте — ИИ пересчитает пайетки только внутри неё.'
+            : brush.tool === 'shape-arc'
+              ? 'Поставьте 2 точки и потяните кривую в любом месте (1/2, 1/4, 2/3); «+ Ряд» дублирует параллельно.'
+              : brush.tool === 'align-lasso'
+                ? brush.alignSubMode === 'duplicate'
+                  ? 'Обведите лассо готовый ряд или узор, чтобы перенести, повернуть, отзеркалить и размножить.'
+                  : 'Обведите лассо пайетки для выравнивания в ряд/дугу или нажмите «Дубль» (Ctrl+D) для копии.'
+                : brush.tool === 'line'
+                  ? 'Удерживайте Shift для ровной линии (0°/45°/90°). ПК: Alt + клик выбирает пайетку.'
+                  : 'На ПК: Alt + клик по любой пайетке для быстрого выбора и сдвига.'}
         </p>
       </section>
 
@@ -169,7 +213,7 @@ export default function ToolSidebar({ brush, onChangeBrush }: ToolSidebarProps) 
             type="range"
             min={0}
             max={60}
-            step={5}
+            step={1}
             value={brush.overlapPercent}
             onChange={(e) => onChangeBrush({ overlapPercent: Number(e.target.value) })}
             className="w-full studio-slider"
@@ -180,6 +224,54 @@ export default function ToolSidebar({ brush, onChangeBrush }: ToolSidebarProps) 
             <span>60% плотно</span>
           </div>
         </div>
+
+        {/* Color opacity / translucency */}
+        <div>
+          <div className="flex items-center justify-between text-xs mb-1.5">
+            <span className="text-[#9AA3B2]">Прозрачность цвета пайетки</span>
+            <span className="font-mono tabular-nums text-[#F4F5F7]">
+              {Math.round(brush.colorOpacity * 100)}%
+            </span>
+          </div>
+          <input
+            type="range"
+            min={1}
+            max={100}
+            step={1}
+            value={Math.max(1, Math.round(brush.colorOpacity * 100))}
+            onChange={(e) =>
+              onChangeBrush({
+                colorOpacity: Math.max(0.01, Number(e.target.value) / 100),
+              })
+            }
+            className="w-full studio-slider"
+          />
+        </div>
+
+        {brush.tool === 'line' && (
+          <div>
+            <div className="flex items-center justify-between text-xs mb-1.5">
+              <span className="text-[#9AA3B2]">Сглаживание дрожания</span>
+              <span className="font-mono tabular-nums text-[#F4F5F7]">
+                {brush.lineSmoothing ?? 45}%
+              </span>
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={100}
+              step={5}
+              value={brush.lineSmoothing ?? 45}
+              onChange={(e) => onChangeBrush({ lineSmoothing: Number(e.target.value) })}
+              className="w-full studio-slider"
+            />
+            <div className="flex justify-between text-[11px] text-[#7D8594] mt-1 font-mono tabular-nums">
+              <span>0% точно</span>
+              <span>45%</span>
+              <span>100% плавно</span>
+            </div>
+          </div>
+        )}
 
         {/* Z-Order */}
         <div>
@@ -239,6 +331,7 @@ export default function ToolSidebar({ brush, onChangeBrush }: ToolSidebarProps) 
                     const first = SEQUIN_PALETTES[s][0];
                     onChangeBrush({
                       series: s,
+                      colorCode: first.code,
                       colorHex: first.hex,
                       colorName: first.name,
                       colorOpacity: SERIES_INFO[s].defaultOpacity,
@@ -263,13 +356,13 @@ export default function ToolSidebar({ brush, onChangeBrush }: ToolSidebarProps) 
             <span
               className="w-6 h-6 rounded-full border border-white/25 shrink-0"
               style={{
-                backgroundColor: brush.colorHex,
+                background: getSwatchBackground(brush.colorHex, brush.series),
                 opacity: brush.colorOpacity,
               }}
             />
             <div className="min-w-0">
               <p className="text-xs font-medium text-[#F4F5F7] truncate">
-                {brush.colorName}
+                {formatSequinColorLabel(brush.colorName, brush.colorCode)}
               </p>
               <p className="text-[11px] text-[#8E97A8] font-mono tabular-nums truncate">
                 {getSeriesDisplayName(brush.series)} · {brush.colorHex}
@@ -288,6 +381,7 @@ export default function ToolSidebar({ brush, onChangeBrush }: ToolSidebarProps) 
               onChange={(e) =>
                 onChangeBrush({
                   series: 'custom',
+                  colorCode: undefined,
                   colorHex: e.target.value.toUpperCase(),
                   colorName: `Свой ${e.target.value.toUpperCase()}`,
                 })
@@ -297,55 +391,59 @@ export default function ToolSidebar({ brush, onChangeBrush }: ToolSidebarProps) 
           </label>
         </div>
 
-        {/* Swatch Grid */}
-        <div className="grid grid-cols-6 gap-2">
+        {/* Swatch Grid with official code labels */}
+        <div className="grid grid-cols-5 gap-1.5 max-h-[260px] overflow-y-auto pr-0.5">
           {activeColors.map((c) => {
             const selected =
               brush.series === c.series &&
-              brush.colorHex.toUpperCase() === c.hex.toUpperCase();
+              (brush.colorCode
+                ? brush.colorCode === c.code
+                : brush.colorHex.toUpperCase() === c.hex.toUpperCase());
             return (
               <button
                 key={c.id}
                 type="button"
-                title={`${c.name} (${SERIES_INFO[c.series as Exclude<SequinSeries, 'custom'>].label})`}
+                title={`${c.code} ${c.name} (${SERIES_INFO[c.series as Exclude<SequinSeries, 'custom'>].label})`}
                 onClick={() =>
                   onChangeBrush({
                     series: c.series,
+                    colorCode: c.code,
                     colorHex: c.hex,
                     colorName: c.name,
                   })
                 }
-                className={`relative w-full aspect-square rounded-full transition-transform hover:scale-110 ${
-                  selected ? 'ring-2 ring-[#E2B86B] ring-offset-2 ring-offset-[#181B22]' : 'ring-1 ring-white/15'
+                className={`group flex flex-col items-center gap-1 rounded-lg py-1.5 px-1 transition-colors ${
+                  selected
+                    ? 'bg-[#E2B86B]/18 ring-1 ring-[#E2B86B]'
+                    : 'hover:bg-white/5'
                 }`}
-                style={{ backgroundColor: c.hex }}
               >
-                {/* Tiny center sewing hole visual cue */}
-                <span className="absolute inset-0 m-auto w-1.5 h-1.5 rounded-full bg-black/40" />
+                <span
+                  className={`relative w-7 h-7 rounded-full transition-transform group-hover:scale-105 shrink-0 ${
+                    selected
+                      ? 'ring-2 ring-[#E2B86B] ring-offset-1 ring-offset-[#181B22]'
+                      : 'ring-1 ring-white/20'
+                  }`}
+                  style={{ background: getSwatchBackground(c.hex, c.series) }}
+                >
+                  <span
+                    className={`absolute inset-0 m-auto w-1.5 h-1.5 rounded-full ${
+                      c.series === 'metallizzati'
+                        ? 'bg-black/45 ring-1 ring-white/40'
+                        : 'bg-black/40'
+                    }`}
+                  />
+                </span>
+                <span
+                  className={`text-[10px] font-mono tabular-nums leading-none tracking-tight ${
+                    selected ? 'text-[#E2B86B] font-semibold' : 'text-[#9AA3B2]'
+                  }`}
+                >
+                  {c.code}
+                </span>
               </button>
             );
           })}
-        </div>
-
-        {/* Color opacity / translucency */}
-        <div>
-          <div className="flex items-center justify-between text-xs mb-1.5">
-            <span className="text-[#9AA3B2]">Прозрачность цвета пайетки</span>
-            <span className="font-mono tabular-nums text-[#F4F5F7]">
-              {Math.round(brush.colorOpacity * 100)}%
-            </span>
-          </div>
-          <input
-            type="range"
-            min={15}
-            max={100}
-            step={5}
-            value={Math.round(brush.colorOpacity * 100)}
-            onChange={(e) =>
-              onChangeBrush({ colorOpacity: Number(e.target.value) / 100 })
-            }
-            className="w-full studio-slider"
-          />
         </div>
 
         {/* Auto-color from image */}

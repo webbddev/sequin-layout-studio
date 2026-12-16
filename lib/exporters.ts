@@ -1,13 +1,50 @@
 import { jsPDF } from 'jspdf';
-import { getSeriesDisplayName, hexToRgb } from './sequin-palettes';
+import {
+  formatSequinColorLabel,
+  getMetallicToneStops,
+  getSeriesDisplayName,
+  hexToRgb,
+} from './sequin-palettes';
 import { renderComposition } from './sequin-renderer';
 import {
   BomSummary,
   CanvasConfig,
   CostSettings,
   SequinItem,
+  SequinSeries,
   SerializedProject,
 } from './sequin-types';
+
+function drawSwatchDisc(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  r: number,
+  hex: string,
+  series: SequinSeries,
+  strokeColor: string,
+  lineWidth = 1.5
+) {
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  if (series === 'metallizzati') {
+    const stops = getMetallicToneStops(hex);
+    const d = r * 0.72;
+    const grad = ctx.createLinearGradient(cx - d, cy - d, cx + d, cy + d);
+    grad.addColorStop(0, stops.silverPeak);
+    grad.addColorStop(0.28, stops.glint);
+    grad.addColorStop(0.54, stops.vivid);
+    grad.addColorStop(0.78, stops.rich);
+    grad.addColorStop(1, stops.deep);
+    ctx.fillStyle = grad;
+  } else {
+    ctx.fillStyle = hex;
+  }
+  ctx.fill();
+  ctx.strokeStyle = strokeColor;
+  ctx.lineWidth = lineWidth;
+  ctx.stroke();
+}
 
 function triggerDownload(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);
@@ -21,7 +58,8 @@ function triggerDownload(blob: Blob, filename: string) {
 }
 
 /**
- * Export pure high-resolution PNG or JPEG of the sequin composition.
+ * Export high-resolution PNG or JPEG (~305 DPI) either as 3D realistic showcase
+ * or as a fabric-print stitch map with full photo, needle holes, direction ticks, and kit codes.
  */
 export function exportCompositionImage(params: {
   format: 'png' | 'jpeg';
@@ -29,8 +67,18 @@ export function exportCompositionImage(params: {
   sequins: SequinItem[];
   refImage: HTMLImageElement | HTMLCanvasElement | null;
   includeUnderlay: boolean;
+  mode?: 'realistic' | 'print-guide';
+  underlayOpacity?: number;
 }) {
-  const { format, config, sequins, refImage, includeUnderlay } = params;
+  const {
+    format,
+    config,
+    sequins,
+    refImage,
+    includeUnderlay,
+    mode = 'realistic',
+    underlayOpacity,
+  } = params;
   const pxPerMm = 12; // ~305 DPI crisp export
   const maxDim = 4200;
   const scale = Math.min(
@@ -45,11 +93,159 @@ export function exportCompositionImage(params: {
   canvas.height = h;
   const ctx = canvas.getContext('2d')!;
 
+  const resolvedOpacity = includeUnderlay
+    ? underlayOpacity ?? (mode === 'print-guide' ? 100 : config.imageOpacity)
+    : 0;
+
   renderComposition(ctx, w, h, config, sequins, refImage, {
     showGrid: false,
-    overrideViewMode: 'realistic',
-    overrideImageOpacity: includeUnderlay ? config.imageOpacity : 0,
+    overrideViewMode: mode === 'print-guide' ? 'schematic' : 'realistic',
+    overrideImageOpacity: resolvedOpacity,
   });
+
+  const prefix = mode === 'print-guide' ? 'paillette-fabric-print' : 'paillette-maket';
+  const mime = format === 'png' ? 'image/png' : 'image/jpeg';
+  canvas.toBlob(
+    (blob) => {
+      if (blob) {
+        triggerDownload(
+          blob,
+          `${prefix}-${Math.round(config.physicalWidthMm)}x${Math.round(config.physicalHeightMm)}mm.${format === 'png' ? 'png' : 'jpg'}`
+        );
+      }
+    },
+    mime,
+    0.95
+  );
+}
+
+/**
+ * Export a clean light-themed printable key & sewing instruction card for the end customer.
+ */
+export function exportClientLegendCard(params: {
+  format: 'png' | 'jpeg';
+  config: CanvasConfig;
+  bom: BomSummary;
+  costSettings: CostSettings;
+}) {
+  const { format, config, bom, costSettings } = params;
+
+  const width = 1480;
+  const pad = 76;
+  const rowH = 54;
+  const rowsCount = Math.max(1, bom.items.length);
+  const height = Math.max(1200, 480 + rowsCount * rowH + 260);
+
+  const canvas = document.createElement('canvas');
+  canvas.width = width;
+  canvas.height = height;
+  const ctx = canvas.getContext('2d')!;
+
+  ctx.fillStyle = '#FFFFFF';
+  ctx.fillRect(0, 0, width, height);
+
+  ctx.fillStyle = '#B8892E';
+  ctx.font = '700 20px sans-serif';
+  ctx.fillText('ALEVTINELLE STUDIO · КЛЮЧ К НАБОРУ ВЫШИВКИ', pad, pad + 18);
+
+  ctx.fillStyle = '#111318';
+  ctx.font = '700 40px sans-serif';
+  ctx.fillText('Карта цветов и инструкция по пришиванию', pad, pad + 68);
+
+  ctx.fillStyle = '#4B5563';
+  ctx.font = '500 22px sans-serif';
+  ctx.fillText(
+    `Полотно: ${Math.round(config.physicalWidthMm)} × ${Math.round(config.physicalHeightMm)} мм  ·  Всего пайеток: ${bom.totalCount} шт.  ·  Комплектация (+${costSettings.reservePercent}%): ${bom.totalWithReserve} шт. (${bom.totalWeightWithReserveGrams.toFixed(1)} г)`,
+    pad,
+    pad + 114
+  );
+
+  // Diameter pills summary
+  ctx.fillStyle = '#F3F4F6';
+  ctx.fillRect(pad, pad + 144, width - pad * 2, 56);
+  ctx.fillStyle = '#111318';
+  ctx.font = '600 22px monospace';
+  ctx.fillText(
+    `2 мм: ${bom.byDiameter[2].withReserve} шт. (${bom.byDiameter[2].grams.toFixed(1)} г)    |    3 мм: ${bom.byDiameter[3].withReserve} шт. (${bom.byDiameter[3].grams.toFixed(1)} г)    |    4 мм: ${bom.byDiameter[4].withReserve} шт. (${bom.byDiameter[4].grams.toFixed(1)} г)`,
+    pad + 24,
+    pad + 180
+  );
+
+  let y = pad + 252;
+  ctx.fillStyle = '#6B7280';
+  ctx.font = '700 20px sans-serif';
+  ctx.fillText('Код', pad + 48, y);
+  ctx.fillText('Серия и цвет', pad + 150, y);
+  ctx.fillText('Калибр', pad + 750, y);
+  ctx.fillText('В схеме', pad + 910, y);
+  ctx.fillText(`В наборе (+${costSettings.reservePercent}%)`, pad + 1060, y);
+  ctx.fillText('Вес', pad + 1260, y);
+
+  y += 16;
+  ctx.strokeStyle = '#D1D5DB';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(pad, y);
+  ctx.lineTo(width - pad, y);
+  ctx.stroke();
+  y += 42;
+
+  for (const item of bom.items) {
+    // Swatch
+    drawSwatchDisc(ctx, pad + 15, y - 8, 13, item.colorHex, item.series, '#9CA3AF', 1.5);
+
+    // Manufacturer color code
+    ctx.fillStyle = '#B8892E';
+    ctx.font = '700 21px monospace';
+    ctx.fillText(item.colorCode ?? '—', pad + 48, y);
+
+    // Series + Latin color name
+    ctx.fillStyle = '#111318';
+    ctx.font = '600 22px sans-serif';
+    ctx.fillText(`${getSeriesDisplayName(item.series)} · ${item.colorName}`, pad + 150, y);
+
+    ctx.font = '500 22px monospace';
+    ctx.fillText(`${item.diameterMm} мм`, pad + 750, y);
+    ctx.fillStyle = '#4B5563';
+    ctx.fillText(`${item.count}`, pad + 910, y);
+    ctx.fillStyle = '#111318';
+    ctx.font = '700 22px monospace';
+    ctx.fillText(`${item.countWithReserve} шт.`, pad + 1060, y);
+    ctx.font = '500 22px monospace';
+    ctx.fillText(`${item.weightWithReserveGrams.toFixed(1)} г`, pad + 1260, y);
+
+    y += rowH;
+  }
+
+  // Sewing instructions block
+  y += 28;
+  ctx.fillStyle = '#F9FAFB';
+  ctx.strokeStyle = '#E5E7EB';
+  ctx.lineWidth = 2;
+  ctx.fillRect(pad, y, width - pad * 2, 178);
+  ctx.strokeRect(pad, y, width - pad * 2, 178);
+
+  ctx.fillStyle = '#111318';
+  ctx.font = '700 22px sans-serif';
+  ctx.fillText('Как пришивать по схеме на ткани:', pad + 28, y + 40);
+
+  ctx.fillStyle = '#374151';
+  ctx.font = '400 20px sans-serif';
+  ctx.fillText(
+    '1. Число внутри кружка на полотне (2, 3, 4) указывает диаметр пайетки в миллиметрах.',
+    pad + 28,
+    y + 80
+  );
+  ctx.fillText(
+    '2. Чёрная точка с белым ореолом — центр прокола иглой; цвет кольца показывает оттенок пайетки.',
+    pad + 28,
+    y + 114
+  );
+  ctx.fillText(
+    '3. Для ровных рядов двигайтесь последовательно вдоль ленты; мелкие детали 2 мм удобно шить бисерной иглой №11–12.',
+    pad + 28,
+    y + 148
+  );
 
   const mime = format === 'png' ? 'image/png' : 'image/jpeg';
   canvas.toBlob(
@@ -57,12 +253,12 @@ export function exportCompositionImage(params: {
       if (blob) {
         triggerDownload(
           blob,
-          `paillette-maket-${Math.round(config.physicalWidthMm)}x${Math.round(config.physicalHeightMm)}mm.${format === 'png' ? 'png' : 'jpg'}`
+          `paillette-legend-${Math.round(config.physicalWidthMm)}x${Math.round(config.physicalHeightMm)}mm.${format === 'png' ? 'png' : 'jpg'}`
         );
       }
     },
     mime,
-    0.94
+    0.95
   );
 }
 
@@ -196,18 +392,21 @@ export function exportPresentationCard(params: {
 
   for (const item of visibleItems) {
     // Swatch
-    ctx.fillStyle = item.colorHex;
-    ctx.beginPath();
-    ctx.arc(rx + 10, ry - 5, 8, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = 'rgba(255,255,255,0.35)';
-    ctx.lineWidth = 1;
-    ctx.stroke();
+    drawSwatchDisc(
+      ctx,
+      rx + 10,
+      ry - 5,
+      8,
+      item.colorHex,
+      item.series,
+      'rgba(255,255,255,0.35)',
+      1
+    );
 
     ctx.fillStyle = '#E6E9EF';
-    ctx.font = '500 16px sans-serif';
-    const label = `${getSeriesDisplayName(item.series)} · ${item.colorName}`;
-    ctx.fillText(label.slice(0, 32), rx + 28, ry);
+    ctx.font = '500 15px sans-serif';
+    const label = `${getSeriesDisplayName(item.series)} · ${formatSequinColorLabel(item.colorName, item.colorCode)}`;
+    ctx.fillText(label.slice(0, 42), rx + 26, ry);
 
     ctx.fillStyle = '#CBD2DE';
     ctx.font = '500 16px monospace';
@@ -275,7 +474,7 @@ function renderCyrillicHeaderImage(text: string, widthPx = 1200, heightPx = 56):
  * for designs larger than a single printable A4 frame, plus a 50mm calibration ruler and BOM page.
  */
 export function exportPdf1To1(params: {
-  mode: 'schematic' | 'color';
+  mode: 'fabric-print' | 'schematic' | 'color';
   config: CanvasConfig;
   sequins: SequinItem[];
   bom: BomSummary;
@@ -300,24 +499,37 @@ export function exportPdf1To1(params: {
   const cols = Math.max(1, Math.ceil(config.physicalWidthMm / printableW));
   const rows = Math.max(1, Math.ceil(config.physicalHeightMm / printableH));
 
-  // Pre-render ghost reference image if schematic or color PDF wants faint guide
-  let fullRefDataUrl: string | null = null;
-  if (refImage && config.imageOpacity > 0) {
+  // Pre-render aligned reference photo at ~6 px/mm so every A4 tile receives its exact crop
+  let fullRefCanvas: HTMLCanvasElement | null = null;
+  const refPxPerMm = 6;
+  const targetAlpha =
+    mode === 'fabric-print'
+      ? 1
+      : mode === 'schematic'
+        ? 0.22
+        : Math.max(0.05, config.imageOpacity / 100);
+
+  if (refImage && (mode === 'fabric-print' || config.imageOpacity > 0)) {
     const c = document.createElement('canvas');
-    c.width = Math.max(300, Math.round(config.physicalWidthMm * 5));
-    c.height = Math.max(300, Math.round(config.physicalHeightMm * 5));
+    c.width = Math.max(300, Math.round(config.physicalWidthMm * refPxPerMm));
+    c.height = Math.max(300, Math.round(config.physicalHeightMm * refPxPerMm));
     const ctx = c.getContext('2d')!;
-    ctx.fillStyle = '#FFFFFF';
+    ctx.fillStyle = mode === 'fabric-print' ? config.clothColor : '#FFFFFF';
     ctx.fillRect(0, 0, c.width, c.height);
-    ctx.globalAlpha = mode === 'schematic' ? 0.18 : config.imageOpacity / 100;
+    ctx.globalAlpha = targetAlpha;
     const imgScale = config.imageScale ?? 1;
-    const pxPerMmPdf = c.width / config.physicalWidthMm;
-    const offX = (config.imageOffsetXMm ?? 0) * pxPerMmPdf;
-    const offY = (config.imageOffsetYMm ?? 0) * pxPerMmPdf;
+    const offX = (config.imageOffsetXMm ?? 0) * refPxPerMm;
+    const offY = (config.imageOffsetYMm ?? 0) * refPxPerMm;
     const drawW = c.width * imgScale;
     const drawH = c.height * imgScale;
-    ctx.drawImage(refImage, c.width / 2 + offX - drawW / 2, c.height / 2 + offY - drawH / 2, drawW, drawH);
-    fullRefDataUrl = c.toDataURL('image/jpeg', 0.85);
+    ctx.drawImage(
+      refImage,
+      c.width / 2 + offX - drawW / 2,
+      c.height / 2 + offY - drawH / 2,
+      drawW,
+      drawH
+    );
+    fullRefCanvas = c;
   }
 
   let pageIndex = 0;
@@ -331,16 +543,19 @@ export function exportPdf1To1(params: {
       const tileW = Math.min(printableW, config.physicalWidthMm - tileOriginX);
       const tileH = Math.min(printableH, config.physicalHeightMm - tileOriginY);
 
-      // Center on page if single tile
       const offsetX = cols === 1 ? margin + (printableW - tileW) / 2 : margin;
       const offsetY = rows === 1 ? margin + headerH + (printableH - tileH) / 2 : margin + headerH;
 
-      // Cyrillic header via canvas PNG
-      const headerLabel = `Пайетка Студия · Масштаб 1:1 (${Math.round(config.physicalWidthMm)}×${Math.round(config.physicalHeightMm)} мм) · Лист ${pageIndex}/${cols * rows}`;
+      const modeLabel =
+        mode === 'fabric-print'
+          ? 'Принт на ткань 1:1'
+          : mode === 'schematic'
+            ? 'Контур-схема 1:1'
+            : 'Цветной макет 1:1';
+      const headerLabel = `Alevtinelle Studio · ${modeLabel} (${Math.round(config.physicalWidthMm)}×${Math.round(config.physicalHeightMm)} мм) · Лист ${pageIndex}/${cols * rows}`;
       const headerImg = renderCyrillicHeaderImage(headerLabel, 1400, 48);
-      doc.addImage(headerImg, 'PNG', margin, 6, 130, 5.5);
+      doc.addImage(headerImg, 'PNG', margin, 6, 132, 5.5);
 
-      // 50mm calibration ruler on page 1 top-right
       if (pageIndex === 1) {
         const rx = pageW - margin - 50;
         const ry = 10;
@@ -355,20 +570,28 @@ export function exportPdf1To1(params: {
         doc.text('50 mm (1:1)', rx + 18, ry - 2.6);
       }
 
-      // Faint underlay cropped conceptually or full if single page
-      if (fullRefDataUrl && cols === 1 && rows === 1) {
+      // Slice exact 1:1 tile crop from aligned reference image (works on 1 or multiple A4 sheets)
+      if (fullRefCanvas) {
+        const sx = Math.round(tileOriginX * refPxPerMm);
+        const sy = Math.round(tileOriginY * refPxPerMm);
+        const sw = Math.max(1, Math.round(tileW * refPxPerMm));
+        const sh = Math.max(1, Math.round(tileH * refPxPerMm));
+        const tileCanvas = document.createElement('canvas');
+        tileCanvas.width = sw;
+        tileCanvas.height = sh;
+        const tctx = tileCanvas.getContext('2d')!;
+        tctx.drawImage(fullRefCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
         doc.addImage(
-          fullRefDataUrl,
+          tileCanvas.toDataURL('image/jpeg', 0.9),
           'JPEG',
           offsetX,
           offsetY,
-          config.physicalWidthMm,
-          config.physicalHeightMm
+          tileW,
+          tileH
         );
       }
 
-      // Tile border / crop marks
-      doc.setDrawColor(190, 190, 190);
+      doc.setDrawColor(180, 180, 180);
       doc.setLineWidth(0.2);
       doc.rect(offsetX, offsetY, tileW, tileH);
 
@@ -394,19 +617,33 @@ export function exportPdf1To1(params: {
           doc.setLineWidth(0.15);
           doc.circle(px, py, r, 'FD');
         } else {
-          doc.setDrawColor(rgb.r, rgb.g, rgb.b);
-          doc.setLineWidth(0.25);
+          // High-contrast cased circle for fabric print / schematic (without stitch direction tick)
+          doc.setDrawColor(25, 25, 30);
+          doc.setLineWidth(0.26);
           doc.circle(px, py, r, 'S');
+
+          doc.setDrawColor(rgb.r, rgb.g, rgb.b);
+          doc.setLineWidth(0.15);
+          doc.circle(px, py, Math.max(0.4, r - 0.08), 'S');
         }
 
-        // Center needle hole dot (exact 0.2mm radius)
-        doc.setFillColor(30, 30, 30);
-        doc.circle(px, py, 0.22, 'F');
+        // White halo + dark needle hole dot in exact center
+        doc.setFillColor(255, 255, 255);
+        doc.circle(px, py, 0.28, 'F');
+        doc.setFillColor(18, 20, 24);
+        doc.circle(px, py, 0.19, 'F');
+
+        // Print millimeter diameter inside circles in schematic / fabric-print modes
+        if (mode !== 'color') {
+          doc.setFontSize(seq.diameterMm >= 4 ? 3.2 : seq.diameterMm >= 3 ? 2.5 : 1.9);
+          doc.setTextColor(18, 20, 24);
+          doc.text(String(seq.diameterMm), px, py + r * 0.56, { align: 'center' });
+        }
       }
     }
   }
 
-  // Final page: BOM Summary rendered crisply via high-res canvas
+  // Final page: BOM & Kit Bag Key rendered crisply via high-res canvas
   doc.addPage('a4', 'portrait');
   const bomCanvas = document.createElement('canvas');
   bomCanvas.width = 1480;
@@ -417,7 +654,7 @@ export function exportPdf1To1(params: {
 
   bctx.fillStyle = '#111318';
   bctx.font = '700 42px sans-serif';
-  bctx.fillText('Спецификация пайеток', 80, 110);
+  bctx.fillText('Ключ к схеме и спецификация материалов', 80, 110);
 
   bctx.fillStyle = '#4B5563';
   bctx.font = '500 24px sans-serif';
@@ -436,7 +673,8 @@ export function exportPdf1To1(params: {
   let y = 290;
   bctx.fillStyle = '#6B7280';
   bctx.font = '600 22px sans-serif';
-  bctx.fillText('Серия и цвет', 80, y);
+  bctx.fillText('Цвет', 80, y);
+  bctx.fillText('Серия, код и цвет', 145, y);
   bctx.fillText('Размер', 760, y);
   bctx.fillText('Кол-во', 940, y);
   bctx.fillText(`С запасом (+${costSettings.reservePercent}%)`, 1100, y);
@@ -451,20 +689,18 @@ export function exportPdf1To1(params: {
   bctx.stroke();
   y += 42;
 
-  for (const item of bom.items.slice(0, 34)) {
-    bctx.fillStyle = item.colorHex;
-    bctx.beginPath();
-    bctx.arc(96, y - 7, 12, 0, Math.PI * 2);
-    bctx.fill();
-    bctx.strokeStyle = '#9CA3AF';
-    bctx.lineWidth = 1.5;
-    bctx.stroke();
+  for (const item of bom.items.slice(0, 32)) {
+    drawSwatchDisc(bctx, 98, y - 7, 13, item.colorHex, item.series, '#9CA3AF', 1.5);
 
     bctx.fillStyle = '#111318';
-    bctx.font = '500 23px sans-serif';
-    bctx.fillText(`${getSeriesDisplayName(item.series)} · ${item.colorName}`, 126, y);
+    bctx.font = '500 22px sans-serif';
+    bctx.fillText(
+      `${getSeriesDisplayName(item.series)} · ${formatSequinColorLabel(item.colorName, item.colorCode)}`,
+      145,
+      y
+    );
 
-    bctx.font = '500 23px monospace';
+    bctx.font = '500 22px monospace';
     bctx.fillText(`${item.diameterMm} мм`, 760, y);
     bctx.fillText(`${item.count}`, 940, y);
     bctx.fillText(`${item.countWithReserve}`, 1100, y);
@@ -477,7 +713,7 @@ export function exportPdf1To1(params: {
   doc.addImage(bomDataUrl, 'JPEG', 0, 0, pageW, pageH);
 
   doc.save(
-    `paillette-1to1-${Math.round(config.physicalWidthMm)}x${Math.round(config.physicalHeightMm)}mm.pdf`
+    `paillette-1to1-${mode}-${Math.round(config.physicalWidthMm)}x${Math.round(config.physicalHeightMm)}mm.pdf`
   );
 }
 

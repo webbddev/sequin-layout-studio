@@ -1,3 +1,4 @@
+import { resolveSequinColorCode } from './sequin-palettes';
 import {
   BomLineItem,
   BomSummary,
@@ -15,6 +16,13 @@ export const WEIGHT_PER_SEQUIN_G: Record<SequinDiameter, number> = {
   4: 0.011,
 };
 
+export function getSequinBomKey(
+  seq: Pick<SequinItem, 'series' | 'colorCode' | 'colorHex' | 'colorName' | 'diameterMm'>
+): string {
+  const code = resolveSequinColorCode(seq);
+  return `${seq.series}__${code ?? seq.colorHex.toUpperCase()}__${seq.diameterMm}`;
+}
+
 export function calculateBom(sequins: SequinItem[], costSettings: CostSettings): BomSummary {
   const byDiameter: BomSummary['byDiameter'] = {
     2: { count: 0, withReserve: 0, grams: 0 },
@@ -28,14 +36,16 @@ export function calculateBom(sequins: SequinItem[], costSettings: CostSettings):
   for (const seq of sequins) {
     byDiameter[seq.diameterMm].count += 1;
 
-    const key = `${seq.series}__${seq.colorHex.toUpperCase()}__${seq.diameterMm}`;
+    const key = getSequinBomKey(seq);
     const existing = grouped.get(key);
     if (existing) {
       existing.count += 1;
     } else {
+      const colorCode = resolveSequinColorCode(seq);
       grouped.set(key, {
         key,
         series: seq.series,
+        colorCode,
         colorHex: seq.colorHex.toUpperCase(),
         colorName: seq.colorName,
         diameterMm: seq.diameterMm,
