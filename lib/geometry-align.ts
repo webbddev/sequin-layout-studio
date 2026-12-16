@@ -9,6 +9,14 @@ export interface SampledSequinPose {
   rotation: number;
 }
 
+export interface CurveBendPoint extends PointMm {
+  locked?: boolean;
+  lockedTangent?: {
+    vx: number;
+    vy: number;
+  };
+}
+
 export interface ArcSolveResult {
   isLine: boolean;
   cx: number;
@@ -27,6 +35,13 @@ export interface CurveLutEntry {
   angle: number;
 }
 
+export interface CurveSegmentBezier {
+  p0: PointMm;
+  p1: PointMm;
+  p2: PointMm;
+  p3: PointMm;
+}
+
 export interface CurveSolveResult {
   isLine: boolean;
   p1: PointMm;
@@ -34,13 +49,19 @@ export interface CurveSolveResult {
   lengthMm: number;
   localRadiusMm?: number;
   lut: CurveLutEntry[];
+  segments: CurveSegmentBezier[];
+  nodeTs: number[];
+  nodeTangents: Array<{ vx: number; vy: number }>;
+  nodeRadiiMm: Array<number | undefined>;
 }
 
 export interface ShapeDraft {
   kind: ShapeKind;
   a: PointMm; // line/arc start OR circle center
-  m: PointMm; // line/arc middle control point
+  m: PointMm; // line/arc middle control point (synced with bends[0])
   b: PointMm; // line/arc end OR circle circumference handle
+  bends?: CurveBendPoint[];
+  hasManualBend?: boolean;
   overlapPercent: number;
   reverseOrder: boolean;
   offsetSide?: 1 | -1; // parallel/concentric step direction for "+ Ряд"
@@ -50,10 +71,18 @@ export interface AlignDraft {
   kind: ShapeKind;
   sequinIds: string[];
   a: PointMm; // line/arc start OR circle center
-  m: PointMm; // line/arc middle control point
+  m: PointMm; // line/arc middle control point (synced with bends[0])
   b: PointMm; // line/arc end OR circle circumference handle
+  bends?: CurveBendPoint[];
   overlapPercent: number;
   hasManualEdit?: boolean;
+}
+
+export function getCurveBends(draft: {
+  m: PointMm;
+  bends?: CurveBendPoint[];
+}): CurveBendPoint[] {
+  return draft.bends && draft.bends.length > 0 ? draft.bends : [draft.m];
 }
 
 export interface DuplicateGroupDraft {
@@ -207,96 +236,468 @@ export function solveArcFromThreePoints(
   };
 }
 
+function normalizeVec(vx: number, vy: number, fbX = 1, fbY = 0): { vx: number; vy: number } {
+  const len = Math.hypot(vx, vy);
+  if (len > 1e-6 && Number.isFinite(len)) {
+    return { vx: vx / len, vy: vy / len };
+  }
+  const fbLen = Math.hypot(fbX, fbY) || 1;
+  return { vx: fbX / fbLen, vy: fbY / fbLen };
+}
+
+function cubicBezierPoint(seg: CurveSegmentBezier, t: number): PointMm {
+  const mt = 1 - t;
+  const mt2 = mt * mt;
+  const t2 = t * t;
+  return {
+    xMm:
+      mt2 * mt * seg.p0.xMm +
+      3 * mt2 * t * seg.p1.xMm +
+      3 * mt * t2 * seg.p2.xMm +
+      t2 * t * seg.p3.xMm,
+    yMm:
+      mt2 * mt * seg.p0.yMm +
+      3 * mt2 * t * seg.p1.yMm +
+      3 * mt * t2 * seg.p2.yMm +
+      t2 * t * seg.p3.yMm,
+  };
+}
+
+function cubicBezierDeriv1(seg: CurveSegmentBezier, t: number): { dx: number; dy: number } {
+  const mt = 1 - t;
+  return {
+    dx:
+      3 * mt * mt * (seg.p1.xMm - seg.p0.xMm) +
+      6 * mt * t * (seg.p2.xMm - seg.p1.xMm) +
+      3 * t * t * (seg.p3.xMm - seg.p2.xMm),
+    dy:
+      3 * mt * mt * (seg.p1.yMm - seg.p0.yMm) +
+      6 * mt * t * (seg.p2.yMm - seg.p1.yMm) +
+      3 * t * t * (seg.p3.yMm - seg.p2.yMm),
+  };
+}
+
+function cubicBezierCurvatureRadius(seg: CurveSegmentBezier, t: number): number | undefined {
+  const mt = 1 - t;
+  const d1 = cubicBezierDeriv1(seg, t);
+  const ddx =
+    6 * mt * (seg.p2.xMm - 2 * seg.p1.xMm + seg.p0.xMm) +
+    6 * t * (seg.p3.xMm - 2 * seg.p2.xMm + seg.p1.xMm);
+  const ddy =
+    6 * mt * (seg.p2.yMm - 2 * seg.p1.yMm + seg.p0.yMm) +
+    6 * t * (seg.p3.yMm - 2 * seg.p2.yMm + seg.p1.yMm);
+  const speed = Math.hypot(d1.dx, d1.dy);
+  const cross = Math.abs(d1.dx * ddy - d1.dy * ddx);
+  const r = cross > 1e-4 ? (speed * speed * speed) / cross : Infinity;
+  return Number.isFinite(r) && r <= 2500 ? r : undefined;
+}
+
 /**
- * Solve a smooth asymmetric quadratic Bezier curve passing strictly through A -> M -> B,
- * placing the curvature peak / tightest local radius right at M (e.g. 1/4, 1/2, 2/3).
+ * Solve a smooth asymmetric curve passing strictly through A -> bends[0..] -> B.
+ * - Single unlocked bend uses a clean asymmetric quadratic Bezier.
+ * - Multiple bends (or a locked bend) use a centripetal Hermite spline with local
+ *   tangent invariance on locked nodes so fixing one radius keeps that section frozen
+ *   while adjusting the opposite end.
  */
-export function solveCurveFromThreePoints(
+export function solveCurveFromPoints(
   a: PointMm,
-  m: PointMm,
+  bends: CurveBendPoint[],
   b: PointMm
 ): CurveSolveResult {
   const chordDx = b.xMm - a.xMm;
   const chordDy = b.yMm - a.yMm;
   const chordLen = Math.hypot(chordDx, chordDy);
   const chordAngle = Math.atan2(chordDy, chordDx);
+  const chordUnit = normalizeVec(chordDx, chordDy);
 
-  const makeLineFallback = (): CurveSolveResult => ({
-    isLine: true,
-    p1: midpointMm(a, b),
-    u: 0.5,
-    lengthMm: chordLen,
-    lut: [
-      { t: 0, xMm: a.xMm, yMm: a.yMm, len: 0, angle: chordAngle },
-      { t: 1, xMm: b.xMm, yMm: b.yMm, len: chordLen, angle: chordAngle },
-    ],
-  });
-
-  if (chordLen < 0.05) {
-    return makeLineFallback();
-  }
-
-  const cross = (m.xMm - a.xMm) * chordDy - (m.yMm - a.yMm) * chordDx;
-  const sagittaAbs = Math.abs(cross) / chordLen;
-  if (sagittaAbs < 0.12) {
-    return makeLineFallback();
-  }
-
-  const s = ((m.xMm - a.xMm) * chordDx + (m.yMm - a.yMm) * chordDy) / (chordLen * chordLen);
-  const u =
-    s < 0.25
-      ? Math.max(0.08, Math.sqrt(Math.max(0.0064, s)))
-      : s > 0.75
-        ? Math.min(0.92, 1 - Math.sqrt(Math.max(0.0064, 1 - s)))
-        : 0.5;
-
-  const denom = 2 * u * (1 - u);
-  const oneMinusU = 1 - u;
-  const p1: PointMm = {
-    xMm: (m.xMm - oneMinusU * oneMinusU * a.xMm - u * u * b.xMm) / denom,
-    yMm: (m.yMm - oneMinusU * oneMinusU * a.yMm - u * u * b.yMm) / denom,
+  const makeLineFallback = (): CurveSolveResult => {
+    const mid = bends[0] ?? midpointMm(a, b);
+    const p1 = {
+      xMm: a.xMm + chordDx * (1 / 3),
+      yMm: a.yMm + chordDy * (1 / 3),
+    };
+    const p2 = {
+      xMm: a.xMm + chordDx * (2 / 3),
+      yMm: a.yMm + chordDy * (2 / 3),
+    };
+    return {
+      isLine: true,
+      p1: mid,
+      u: 0.5,
+      lengthMm: chordLen,
+      lut: [
+        { t: 0, xMm: a.xMm, yMm: a.yMm, len: 0, angle: chordAngle },
+        { t: 1, xMm: b.xMm, yMm: b.yMm, len: chordLen, angle: chordAngle },
+      ],
+      segments: [{ p0: a, p1, p2, p3: b }],
+      nodeTs: [0, ...bends.map((_, i) => (i + 1) / (bends.length + 1)), 1],
+      nodeTangents: [chordUnit, ...bends.map(() => chordUnit), chordUnit],
+      nodeRadiiMm: bends.map(() => undefined),
+    };
   };
 
-  const steps = 96;
+  if (chordLen < 0.05 || bends.length === 0) {
+    return makeLineFallback();
+  }
+
+  let maxSagitta = 0;
+  for (const pt of bends) {
+    const cross = Math.abs((pt.xMm - a.xMm) * chordDy - (pt.yMm - a.yMm) * chordDx);
+    const sag = cross / chordLen;
+    if (sag > maxSagitta) maxSagitta = sag;
+  }
+  if (maxSagitta < 0.12) {
+    return makeLineFallback();
+  }
+
+  // Single bend: fast, clean asymmetric quadratic Bezier (zero jump when toggling lock)
+  if (bends.length === 1) {
+    const m = bends[0];
+    const s = ((m.xMm - a.xMm) * chordDx + (m.yMm - a.yMm) * chordDy) / (chordLen * chordLen);
+    const u =
+      s < 0.25
+        ? Math.max(0.08, Math.sqrt(Math.max(0.0064, s)))
+        : s > 0.75
+          ? Math.min(0.92, 1 - Math.sqrt(Math.max(0.0064, 1 - s)))
+          : 0.5;
+
+    const denom = 2 * u * (1 - u);
+    const oneMinusU = 1 - u;
+    const p1Quad: PointMm = {
+      xMm: (m.xMm - oneMinusU * oneMinusU * a.xMm - u * u * b.xMm) / denom,
+      yMm: (m.yMm - oneMinusU * oneMinusU * a.yMm - u * u * b.yMm) / denom,
+    };
+
+    const steps = 96;
+    const lut: CurveLutEntry[] = [];
+    let accLen = 0;
+    let prevX = a.xMm;
+    let prevY = a.yMm;
+
+    for (let i = 0; i <= steps; i++) {
+      const t = i / steps;
+      const mt = 1 - t;
+      const xMm = mt * mt * a.xMm + 2 * mt * t * p1Quad.xMm + t * t * b.xMm;
+      const yMm = mt * mt * a.yMm + 2 * mt * t * p1Quad.yMm + t * t * b.yMm;
+      if (i > 0) {
+        accLen += Math.hypot(xMm - prevX, yMm - prevY);
+      }
+      const dx = 2 * mt * (p1Quad.xMm - a.xMm) + 2 * t * (b.xMm - p1Quad.xMm);
+      const dy = 2 * mt * (p1Quad.yMm - a.yMm) + 2 * t * (b.yMm - p1Quad.yMm);
+      const angle = Math.hypot(dx, dy) > 1e-6 ? Math.atan2(dy, dx) : chordAngle;
+      lut.push({ t, xMm, yMm, len: accLen, angle });
+      prevX = xMm;
+      prevY = yMm;
+    }
+
+    const tx0 = p1Quad.xMm - a.xMm;
+    const ty0 = p1Quad.yMm - a.yMm;
+    const txU = 2 * oneMinusU * (p1Quad.xMm - a.xMm) + 2 * u * (b.xMm - p1Quad.xMm);
+    const tyU = 2 * oneMinusU * (p1Quad.yMm - a.yMm) + 2 * u * (b.yMm - p1Quad.yMm);
+    const tx1 = b.xMm - p1Quad.xMm;
+    const ty1 = b.yMm - p1Quad.yMm;
+
+    const ddx = 2 * (a.xMm - 2 * p1Quad.xMm + b.xMm);
+    const ddy = 2 * (a.yMm - 2 * p1Quad.yMm + b.yMm);
+    const speedU = Math.hypot(txU, tyU);
+    const cross2 = Math.abs(txU * ddy - tyU * ddx);
+    const rawLocalR = cross2 > 1e-4 ? (speedU * speedU * speedU) / cross2 : Infinity;
+    const localRadiusMm =
+      Number.isFinite(rawLocalR) && rawLocalR <= 2500 ? rawLocalR : undefined;
+
+    // Degree-elevate to single cubic Bezier for unified rendering
+    const c1: PointMm = {
+      xMm: a.xMm + (2 / 3) * (p1Quad.xMm - a.xMm),
+      yMm: a.yMm + (2 / 3) * (p1Quad.yMm - a.yMm),
+    };
+    const c2: PointMm = {
+      xMm: b.xMm + (2 / 3) * (p1Quad.xMm - b.xMm),
+      yMm: b.yMm + (2 / 3) * (p1Quad.yMm - b.yMm),
+    };
+
+    return {
+      isLine: false,
+      p1: p1Quad,
+      u,
+      lengthMm: accLen,
+      localRadiusMm,
+      lut,
+      segments: [{ p0: a, p1: c1, p2: c2, p3: b }],
+      nodeTs: [0, u, 1],
+      nodeTangents: [
+        normalizeVec(tx0, ty0, chordUnit.vx, chordUnit.vy),
+        normalizeVec(txU, tyU, chordUnit.vx, chordUnit.vy),
+        normalizeVec(tx1, ty1, chordUnit.vx, chordUnit.vy),
+      ],
+      nodeRadiiMm: [localRadiusMm],
+    };
+  }
+
+  // Multi-point (or locked) curve: Centripetal Cubic Hermite Spline
+  const nodes: PointMm[] = [a, ...bends, b];
+  const numNodes = nodes.length;
+  const numSegs = numNodes - 1;
+
+  const segLens: number[] = [];
+  const segDirs: Array<{ vx: number; vy: number }> = [];
+  for (let i = 0; i < numSegs; i++) {
+    const dx = nodes[i + 1].xMm - nodes[i].xMm;
+    const dy = nodes[i + 1].yMm - nodes[i].yMm;
+    const d = Math.max(0.05, Math.hypot(dx, dy));
+    segLens.push(d);
+    segDirs.push(normalizeVec(dx, dy, chordUnit.vx, chordUnit.vy));
+  }
+
+  const nodeTangents: Array<{ vx: number; vy: number }> = new Array(numNodes);
+
+  // 1. Interior tangents (index 1 .. numNodes - 2)
+  for (let i = 1; i <= numNodes - 2; i++) {
+    const bend = bends[i - 1];
+    if (bend.locked && bend.lockedTangent) {
+      nodeTangents[i] = normalizeVec(
+        bend.lockedTangent.vx,
+        bend.lockedTangent.vy,
+        segDirs[i - 1].vx,
+        segDirs[i - 1].vy
+      );
+      continue;
+    }
+
+    const dt1 = Math.sqrt(segLens[i - 1]);
+    const dt2 = Math.sqrt(segLens[i]);
+    const s1x = (nodes[i].xMm - nodes[i - 1].xMm) / dt1;
+    const s1y = (nodes[i].yMm - nodes[i - 1].yMm) / dt1;
+    const s2x = (nodes[i + 1].xMm - nodes[i].xMm) / dt2;
+    const s2y = (nodes[i + 1].yMm - nodes[i].yMm) / dt2;
+    const tx = (s1x * dt2 + s2x * dt1) / (dt1 + dt2);
+    const ty = (s1y * dt2 + s2y * dt1) / (dt1 + dt2);
+    nodeTangents[i] = normalizeVec(
+      tx,
+      ty,
+      nodes[i + 1].xMm - nodes[i - 1].xMm,
+      nodes[i + 1].yMm - nodes[i - 1].yMm
+    );
+  }
+
+  // 2. Endpoint tangents via natural chord reflection (depends ONLY on adjacent node+tangent!)
+  const reflectAcrossChord = (
+    tVec: { vx: number; vy: number },
+    chordDir: { vx: number; vy: number }
+  ) => {
+    const dot = tVec.vx * chordDir.vx + tVec.vy * chordDir.vy;
+    const rx = 2 * dot * chordDir.vx - tVec.vx;
+    const ry = 2 * dot * chordDir.vy - tVec.vy;
+    const res = normalizeVec(rx, ry, chordDir.vx, chordDir.vy);
+    if (res.vx * chordDir.vx + res.vy * chordDir.vy < 0.1) {
+      return normalizeVec(res.vx + chordDir.vx * 0.5, res.vy + chordDir.vy * 0.5, chordDir.vx, chordDir.vy);
+    }
+    return res;
+  };
+
+  nodeTangents[0] = reflectAcrossChord(nodeTangents[1], segDirs[0]);
+  nodeTangents[numNodes - 1] = reflectAcrossChord(
+    nodeTangents[numNodes - 2],
+    segDirs[numSegs - 1]
+  );
+
+  // 3. Build cubic Bezier segments
+  const segments: CurveSegmentBezier[] = [];
+  for (let i = 0; i < numSegs; i++) {
+    const d = segLens[i];
+    const e = segDirs[i];
+    const u0 = nodeTangents[i];
+    const u1 = nodeTangents[i + 1];
+
+    const dot0 = Math.max(0.45, Math.min(1, u0.vx * e.vx + u0.vy * e.vy));
+    const dot1 = Math.max(0.45, Math.min(1, u1.vx * e.vx + u1.vy * e.vy));
+    const lenOut = Math.min(d * 0.46, d / (3 * dot0));
+    const lenIn = Math.min(d * 0.46, d / (3 * dot1));
+
+    const p0 = nodes[i];
+    const p3 = nodes[i + 1];
+    const p1: PointMm = {
+      xMm: p0.xMm + u0.vx * lenOut,
+      yMm: p0.yMm + u0.vy * lenOut,
+    };
+    const p2: PointMm = {
+      xMm: p3.xMm - u1.vx * lenIn,
+      yMm: p3.yMm - u1.vy * lenIn,
+    };
+    segments.push({ p0, p1, p2, p3 });
+  }
+
+  // 4. Arc-length lookup table across all segments
+  const subSteps = 36;
   const lut: CurveLutEntry[] = [];
   let accLen = 0;
   let prevX = a.xMm;
   let prevY = a.yMm;
+  const nodeTs: number[] = [0];
 
-  for (let i = 0; i <= steps; i++) {
-    const t = i / steps;
-    const mt = 1 - t;
-    const xMm = mt * mt * a.xMm + 2 * mt * t * p1.xMm + t * t * b.xMm;
-    const yMm = mt * mt * a.yMm + 2 * mt * t * p1.yMm + t * t * b.yMm;
-    if (i > 0) {
-      accLen += Math.hypot(xMm - prevX, yMm - prevY);
+  for (let sIdx = 0; sIdx < numSegs; sIdx++) {
+    const seg = segments[sIdx];
+    const startStep = sIdx === 0 ? 0 : 1;
+    for (let j = startStep; j <= subSteps; j++) {
+      const localT = j / subSteps;
+      const globalT = (sIdx + localT) / numSegs;
+      const pt = cubicBezierPoint(seg, localT);
+      if (lut.length > 0) {
+        accLen += Math.hypot(pt.xMm - prevX, pt.yMm - prevY);
+      }
+      const d1 = cubicBezierDeriv1(seg, localT);
+      const angle =
+        Math.hypot(d1.dx, d1.dy) > 1e-6
+          ? Math.atan2(d1.dy, d1.dx)
+          : Math.atan2(segDirs[sIdx].vy, segDirs[sIdx].vx);
+      lut.push({ t: globalT, xMm: pt.xMm, yMm: pt.yMm, len: accLen, angle });
+      prevX = pt.xMm;
+      prevY = pt.yMm;
     }
-    const dx = 2 * mt * (p1.xMm - a.xMm) + 2 * t * (b.xMm - p1.xMm);
-    const dy = 2 * mt * (p1.yMm - a.yMm) + 2 * t * (b.yMm - p1.yMm);
-    const angle = Math.hypot(dx, dy) > 1e-6 ? Math.atan2(dy, dx) : chordAngle;
-    lut.push({ t, xMm, yMm, len: accLen, angle });
-    prevX = xMm;
-    prevY = yMm;
+    nodeTs.push((sIdx + 1) / numSegs);
   }
 
-  // Local radius of curvature right at t = u (point M)
-  const txU = 2 * oneMinusU * (p1.xMm - a.xMm) + 2 * u * (b.xMm - p1.xMm);
-  const tyU = 2 * oneMinusU * (p1.yMm - a.yMm) + 2 * u * (b.yMm - p1.yMm);
-  const ddx = 2 * (a.xMm - 2 * p1.xMm + b.xMm);
-  const ddy = 2 * (a.yMm - 2 * p1.yMm + b.yMm);
-  const speedU = Math.hypot(txU, tyU);
-  const cross2 = Math.abs(txU * ddy - tyU * ddx);
-  const rawLocalR = cross2 > 1e-4 ? (speedU * speedU * speedU) / cross2 : Infinity;
-  const localRadiusMm =
-    Number.isFinite(rawLocalR) && rawLocalR <= 2500 ? rawLocalR : undefined;
+  const nodeRadiiMm: Array<number | undefined> = [];
+  for (let i = 1; i <= numNodes - 2; i++) {
+    const rLeft = cubicBezierCurvatureRadius(segments[i - 1], 1);
+    const rRight = cubicBezierCurvatureRadius(segments[i], 0);
+    if (rLeft !== undefined && rRight !== undefined) {
+      nodeRadiiMm.push((rLeft + rRight) / 2);
+    } else {
+      nodeRadiiMm.push(rLeft ?? rRight);
+    }
+  }
 
   return {
     isLine: false,
-    p1,
-    u,
+    p1: segments[0].p1,
+    u: nodeTs[1] ?? 0.5,
     lengthMm: accLen,
-    localRadiusMm,
+    localRadiusMm: nodeRadiiMm[0],
     lut,
+    segments,
+    nodeTs,
+    nodeTangents,
+    nodeRadiiMm,
+  };
+}
+
+/**
+ * Convenience wrapper for 3-point curve solving (single middle control point).
+ */
+export function solveCurveFromThreePoints(
+  a: PointMm,
+  m: PointMm,
+  b: PointMm
+): CurveSolveResult {
+  return solveCurveFromPoints(a, [m], b);
+}
+
+/**
+ * Insert a new bend point along the curve/arc in topological order (matching parametric pathT in [0, 1]).
+ */
+export function insertCurveBendAtPathT(
+  draft: { kind: ShapeKind; a: PointMm; m: PointMm; b: PointMm; bends?: CurveBendPoint[] },
+  newPoint: PointMm,
+  pathT: number
+): { bends: CurveBendPoint[]; insertedIndex: number } {
+  const newBend: CurveBendPoint = { xMm: newPoint.xMm, yMm: newPoint.yMm };
+
+  if (draft.kind === 'line') {
+    return { bends: [newBend], insertedIndex: 0 };
+  }
+
+  if (draft.kind === 'arc') {
+    const arc = solveArcFromThreePoints(draft.a, draft.m, draft.b);
+    let mT = 0.5;
+    if (!arc.isLine && Math.abs(arc.deltaAngle) > 1e-4) {
+      const angM = Math.atan2(draft.m.yMm - arc.cy, draft.m.xMm - arc.cx);
+      const rel =
+        arc.deltaAngle >= 0
+          ? normalizeAngle0To2Pi(angM - arc.startAngle)
+          : normalizeAngle0To2Pi(arc.startAngle - angM);
+      mT = Math.max(0.05, Math.min(0.95, rel / Math.abs(arc.deltaAngle)));
+    }
+    const existing: CurveBendPoint = { xMm: draft.m.xMm, yMm: draft.m.yMm };
+    return pathT < mT
+      ? { bends: [newBend, existing], insertedIndex: 0 }
+      : { bends: [existing, newBend], insertedIndex: 1 };
+  }
+
+  const currentBends = getCurveBends(draft).map((bp) => ({ ...bp }));
+  const solved = solveCurveFromPoints(draft.a, currentBends, draft.b);
+  let insertIdx = currentBends.length;
+  for (let i = 0; i < currentBends.length; i++) {
+    const nodeT = solved.nodeTs[i + 1] ?? (i + 1) / (currentBends.length + 1);
+    if (pathT < nodeT) {
+      insertIdx = i;
+      break;
+    }
+  }
+  const nextBends = [...currentBends];
+  nextBends.splice(insertIdx, 0, newBend);
+  return { bends: nextBends, insertedIndex: insertIdx };
+}
+
+/**
+ * Lock or unlock a bend point (freezing both its position and local curve tangent).
+ * Automatically promotes 'arc' to 'curve' when locking so subsequent edits preserve the fixed radius.
+ */
+export function toggleCurveBendLock(
+  draft: { kind: ShapeKind; a: PointMm; m: PointMm; b: PointMm; bends?: CurveBendPoint[] },
+  bendIndex: number
+): { kind: ShapeKind; bends: CurveBendPoint[]; locked: boolean } {
+  const baseBends: CurveBendPoint[] =
+    draft.kind === 'arc'
+      ? [{ xMm: draft.m.xMm, yMm: draft.m.yMm }]
+      : getCurveBends(draft).map((bp) => ({ ...bp }));
+
+  const idx = Math.max(0, Math.min(baseBends.length - 1, bendIndex));
+  const target = baseBends[idx];
+  const nextLocked = !target.locked;
+
+  if (!nextLocked) {
+    baseBends[idx] = { xMm: target.xMm, yMm: target.yMm, locked: false };
+    return {
+      kind: draft.kind === 'arc' ? 'curve' : draft.kind,
+      bends: baseBends,
+      locked: false,
+    };
+  }
+
+  let tangent: { vx: number; vy: number } = normalizeVec(
+    draft.b.xMm - draft.a.xMm,
+    draft.b.yMm - draft.a.yMm
+  );
+
+  if (draft.kind === 'arc') {
+    const arc = solveArcFromThreePoints(draft.a, draft.m, draft.b);
+    if (!arc.isLine) {
+      const angM = Math.atan2(target.yMm - arc.cy, target.xMm - arc.cx);
+      const tOffset = arc.deltaAngle >= 0 ? Math.PI / 2 : -Math.PI / 2;
+      tangent = {
+        vx: Math.cos(angM + tOffset),
+        vy: Math.sin(angM + tOffset),
+      };
+    }
+  } else {
+    const solved = solveCurveFromPoints(draft.a, baseBends, draft.b);
+    const nodeTan = solved.nodeTangents[idx + 1];
+    if (nodeTan) {
+      tangent = { vx: nodeTan.vx, vy: nodeTan.vy };
+    }
+  }
+
+  baseBends[idx] = {
+    xMm: target.xMm,
+    yMm: target.yMm,
+    locked: true,
+    lockedTangent: tangent,
+  };
+
+  return {
+    kind: draft.kind === 'line' ? 'curve' : draft.kind === 'arc' ? 'curve' : draft.kind,
+    bends: baseBends,
+    locked: true,
   };
 }
 
@@ -331,15 +732,16 @@ function sampleCurveAtDistance(lut: CurveLutEntry[], targetLen: number): Sampled
 }
 
 /**
- * Find the closest point along a line, circular arc, or flexible Bezier curve
- * so the user can grab and bend the draft at any location (1/4, 1/2, 2/3, etc.).
+ * Find the closest point along a line, circular arc, or multi-bend curve
+ * so the user can grab, bend, or insert new bend points anywhere along the path.
  */
 export function findClosestPointOnDraftPath(
   kind: ShapeKind,
   a: PointMm,
   m: PointMm,
   b: PointMm,
-  targetMm: PointMm
+  targetMm: PointMm,
+  bends?: CurveBendPoint[]
 ): { closestMm: PointMm; distMm: number; t: number } | null {
   if (kind === 'circle') return null;
 
@@ -356,7 +758,8 @@ export function findClosestPointOnDraftPath(
       });
     }
   } else if (kind === 'curve') {
-    const solved = solveCurveFromThreePoints(a, m, b);
+    const activeBends = bends && bends.length > 0 ? bends : [m];
+    const solved = solveCurveFromPoints(a, activeBends, b);
     if (solved.isLine) {
       for (let i = 0; i <= N; i++) {
         const t = i / N;
@@ -367,14 +770,8 @@ export function findClosestPointOnDraftPath(
         });
       }
     } else {
-      for (let i = 0; i <= N; i++) {
-        const t = i / N;
-        const mt = 1 - t;
-        samples.push({
-          xMm: mt * mt * a.xMm + 2 * mt * t * solved.p1.xMm + t * t * b.xMm,
-          yMm: mt * mt * a.yMm + 2 * mt * t * solved.p1.yMm + t * t * b.yMm,
-          t,
-        });
+      for (const entry of solved.lut) {
+        samples.push({ xMm: entry.xMm, yMm: entry.yMm, t: entry.t });
       }
     }
   } else {
@@ -436,7 +833,7 @@ export function findClosestPointOnDraftPath(
 }
 
 /**
- * Sample evenly distributed points along a line, 3-point circular arc, or asymmetric Bezier curve
+ * Sample evenly distributed points along a line, 3-point circular arc, or multi-bend curve
  * from A to B so both endpoints align cleanly and interior spacing matches overlapPercent closely.
  */
 export function sampleEvenPointsOnLineOrArc(
@@ -445,7 +842,9 @@ export function sampleEvenPointsOnLineOrArc(
   m: PointMm,
   b: PointMm,
   diameterMm: number,
-  overlapPercent: number
+  overlapPercent: number,
+  bends?: CurveBendPoint[],
+  selectedBendIndex?: number
 ): {
   points: SampledSequinPose[];
   stepMm: number;
@@ -456,13 +855,21 @@ export function sampleEvenPointsOnLineOrArc(
   const nominalStep = Math.max(0.5, diameterMm * (1 - overlapPercent / 100));
 
   if (kind === 'curve') {
-    const curve = solveCurveFromThreePoints(a, m, b);
+    const activeBends = bends && bends.length > 0 ? bends : [m];
+    const curve = solveCurveFromPoints(a, activeBends, b);
     const lengthMm = curve.lengthMm;
+    const activeR =
+      selectedBendIndex !== undefined &&
+      selectedBendIndex >= 0 &&
+      selectedBendIndex < curve.nodeRadiiMm.length
+        ? curve.nodeRadiiMm[selectedBendIndex]
+        : curve.localRadiusMm;
+
     const fallbackArc: ArcSolveResult = {
       isLine: curve.isLine,
       cx: 0,
       cy: 0,
-      radiusMm: curve.localRadiusMm ?? Infinity,
+      radiusMm: activeR ?? Infinity,
       startAngle: Math.atan2(b.yMm - a.yMm, b.xMm - a.xMm),
       deltaAngle: 0,
       lengthMm,
@@ -474,7 +881,7 @@ export function sampleEvenPointsOnLineOrArc(
         stepMm: 0,
         lengthMm,
         arc: fallbackArc,
-        radiusMm: curve.localRadiusMm,
+        radiusMm: activeR,
       };
     }
 
@@ -491,7 +898,7 @@ export function sampleEvenPointsOnLineOrArc(
       stepMm,
       lengthMm,
       arc: fallbackArc,
-      radiusMm: curve.localRadiusMm,
+      radiusMm: activeR,
     };
   }
 
@@ -844,7 +1251,14 @@ export function fitBestGeometryForSequins(
     mPt: PointMm,
     bPt: PointMm
   ): AlignDraft => {
-    const base = { kind: draftKind, sequinIds, a: aPt, m: mPt, b: bPt };
+    const base: Omit<AlignDraft, 'overlapPercent'> = {
+      kind: draftKind,
+      sequinIds,
+      a: aPt,
+      m: mPt,
+      b: bPt,
+      bends: draftKind === 'curve' ? [{ xMm: mPt.xMm, yMm: mPt.yMm }] : undefined,
+    };
     const map = new Map<string, SequinItem>();
     for (const s of items) map.set(s.id, s);
     return {
@@ -937,7 +1351,7 @@ export function fitBestGeometryForSequins(
  * Estimate effective overlap percentage (0..60) from current AlignDraft geometry and captured sequins.
  */
 export function estimateOverlapFromAlignDraft(
-  draft: Pick<AlignDraft, 'kind' | 'sequinIds' | 'a' | 'm' | 'b'>,
+  draft: Pick<AlignDraft, 'kind' | 'sequinIds' | 'a' | 'm' | 'b' | 'bends'>,
   sequinsById: Map<string, SequinItem>
 ): number {
   const items = draft.sequinIds
@@ -959,7 +1373,7 @@ export function estimateOverlapFromAlignDraft(
     const len = Math.hypot(draft.b.xMm - draft.a.xMm, draft.b.yMm - draft.a.yMm);
     stepMm = len / (n - 1);
   } else if (draft.kind === 'curve') {
-    const curve = solveCurveFromThreePoints(draft.a, draft.m, draft.b);
+    const curve = solveCurveFromPoints(draft.a, getCurveBends(draft), draft.b);
     stepMm = curve.lengthMm / (n - 1);
   } else {
     const arc = solveArcFromThreePoints(draft.a, draft.m, draft.b);
@@ -1031,7 +1445,7 @@ export function rescaleAlignDraftOverlap(
 
   const curLen =
     draft.kind === 'curve'
-      ? Math.max(0.5, solveCurveFromThreePoints(draft.a, draft.m, draft.b).lengthMm)
+      ? Math.max(0.5, solveCurveFromPoints(draft.a, getCurveBends(draft), draft.b).lengthMm)
       : Math.max(0.5, solveArcFromThreePoints(draft.a, draft.m, draft.b).lengthMm);
   const targetLengthMm = Math.max(0.5, (n - 1) * targetStepMm);
   const scale = targetLengthMm / curLen;
@@ -1040,12 +1454,17 @@ export function rescaleAlignDraftOverlap(
     xMm: pivot.xMm + (p.xMm - pivot.xMm) * scale,
     yMm: pivot.yMm + (p.yMm - pivot.yMm) * scale,
   });
+  const nextBends = draft.bends?.map((bp) => ({
+    ...bp,
+    ...scalePt(bp),
+  }));
 
   return {
     ...draft,
     a: scalePt(draft.a),
-    m: scalePt(draft.m),
+    m: nextBends && nextBends.length > 0 ? { xMm: nextBends[0].xMm, yMm: nextBends[0].yMm } : scalePt(draft.m),
     b: scalePt(draft.b),
+    bends: nextBends,
     overlapPercent: clampedOverlap,
   };
 }
@@ -1056,7 +1475,8 @@ export function rescaleAlignDraftOverlap(
  */
 export function computeAlignedSequinUpdates(
   sequinsById: Map<string, SequinItem>,
-  draft: AlignDraft
+  draft: AlignDraft,
+  selectedBendIndex?: number
 ): {
   updates: Array<{ id: string; xMm: number; yMm: number; rotation: number }>;
   stepMm: number;
@@ -1105,7 +1525,15 @@ export function computeAlignedSequinUpdates(
   }
 
   if (draft.kind === 'curve') {
-    const curve = solveCurveFromThreePoints(draft.a, draft.m, draft.b);
+    const activeBends = getCurveBends(draft);
+    const curve = solveCurveFromPoints(draft.a, activeBends, draft.b);
+    const activeR =
+      selectedBendIndex !== undefined &&
+      selectedBendIndex >= 0 &&
+      selectedBendIndex < curve.nodeRadiiMm.length
+        ? curve.nodeRadiiMm[selectedBendIndex]
+        : curve.localRadiusMm;
+
     if (!curve.isLine && curve.lut.length >= 2) {
       const ordered = [...items].sort((s1, s2) => {
         const nearestLen = (s: SequinItem) => {
@@ -1137,7 +1565,7 @@ export function computeAlignedSequinUpdates(
         updates,
         stepMm: curve.lengthMm / (n - 1),
         lengthMm: curve.lengthMm,
-        radiusMm: curve.localRadiusMm,
+        radiusMm: activeR,
       };
     }
   }
@@ -1269,42 +1697,36 @@ export function offsetShapeDraftParallel(
   }
 
   if (draft.kind === 'curve') {
-    const curve = solveCurveFromThreePoints(draft.a, draft.m, draft.b);
+    const activeBends = getCurveBends(draft);
+    const curve = solveCurveFromPoints(draft.a, activeBends, draft.b);
     if (!curve.isLine) {
-      const normalShift = (p: PointMm, tx: number, ty: number): PointMm => {
-        const tLen = Math.hypot(tx, ty);
-        if (tLen < 1e-4) {
-          const cdx = draft.b.xMm - draft.a.xMm;
-          const cdy = draft.b.yMm - draft.a.yMm;
-          const cl = Math.hypot(cdx, cdy) || 1;
-          return {
-            xMm: p.xMm + (-cdy / cl) * stepMm * side,
-            yMm: p.yMm + (cdx / cl) * stepMm * side,
-          };
-        }
-        return {
-          xMm: p.xMm + (-ty / tLen) * stepMm * side,
-          yMm: p.yMm + (tx / tLen) * stepMm * side,
-        };
-      };
-      const tAx = curve.p1.xMm - draft.a.xMm;
-      const tAy = curve.p1.yMm - draft.a.yMm;
-      const oneMinusU = 1 - curve.u;
-      const tMx =
-        2 * oneMinusU * (curve.p1.xMm - draft.a.xMm) +
-        2 * curve.u * (draft.b.xMm - curve.p1.xMm);
-      const tMy =
-        2 * oneMinusU * (curve.p1.yMm - draft.a.yMm) +
-        2 * curve.u * (draft.b.yMm - curve.p1.yMm);
-      const tBx = draft.b.xMm - curve.p1.xMm;
-      const tBy = draft.b.yMm - curve.p1.yMm;
+      const normalShift = (
+        p: PointMm,
+        tangent: { vx: number; vy: number }
+      ): PointMm => ({
+        xMm: p.xMm + -tangent.vy * stepMm * side,
+        yMm: p.yMm + tangent.vx * stepMm * side,
+      });
+
+      const nextA = normalShift(draft.a, curve.nodeTangents[0]);
+      const nextB = normalShift(
+        draft.b,
+        curve.nodeTangents[curve.nodeTangents.length - 1]
+      );
+      const nextBends: CurveBendPoint[] = activeBends.map((bp, i) => ({
+        ...bp,
+        ...normalShift(bp, curve.nodeTangents[i + 1] ?? curve.nodeTangents[0]),
+      }));
 
       return {
         ...draft,
         offsetSide: side,
-        a: normalShift(draft.a, tAx, tAy),
-        m: normalShift(draft.m, tMx, tMy),
-        b: normalShift(draft.b, tBx, tBy),
+        a: nextA,
+        m: nextBends[0]
+          ? { xMm: nextBends[0].xMm, yMm: nextBends[0].yMm }
+          : draft.m,
+        b: nextB,
+        bends: nextBends,
       };
     }
   }

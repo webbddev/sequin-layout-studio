@@ -28,10 +28,13 @@ import {
   FlipHorizontal2,
   FlipVertical2,
   ArrowUpDown,
+  Lock,
+  Unlock,
 } from 'lucide-react';
 import CalibrationModal from './CalibrationModal';
 import {
   AlignDraft,
+  CurveBendPoint,
   DuplicateGroupDraft,
   ShapeDraft,
   ShapeKind,
@@ -41,6 +44,8 @@ import {
   estimateOverlapFromAlignDraft,
   findClosestPointOnDraftPath,
   fitBestGeometryForSequins,
+  getCurveBends,
+  insertCurveBendAtPathT,
   isPointInOrNearPolygon,
   midpointMm,
   offsetShapeDraftParallel,
@@ -49,7 +54,8 @@ import {
   sampleEvenPointsOnLineOrArc,
   snapPoint45Deg,
   solveArcFromThreePoints,
-  solveCurveFromThreePoints,
+  solveCurveFromPoints,
+  toggleCurveBendLock,
 } from '@/lib/geometry-align';
 import {
   packMixBrushCluster,
@@ -480,6 +486,7 @@ export default function SequinCanvas({
   const draggingHandleRef = useRef<{
     mode: 'shape' | 'align';
     handle: 'a' | 'm' | 'b';
+    bendIndex?: number;
     pointerType: string;
     promoteToCurve?: boolean;
   } | null>(null);
@@ -489,10 +496,11 @@ export default function SequinCanvas({
     startOffsetYMm: number;
     pointerType: string;
   } | null>(null);
-  const hoveredHandleRef = useRef<'a' | 'm' | 'b' | null>(null);
-  const hoveredCurvePointRef = useRef<PointMm | null>(null);
+  const hoveredHandleRef = useRef<{ handle: 'a' | 'm' | 'b'; bendIndex?: number } | null>(null);
+  const hoveredCurvePointRef = useRef<(PointMm & { isAdd?: boolean }) | null>(null);
   const isHoveringDraftControlRef = useRef(false);
   const [isHoveringDraftControl, setIsHoveringDraftControl] = useState(false);
+  const [selectedBendIndex, setSelectedBendIndex] = useState<number>(0);
 
   const activeShapeDraft =
     interactionMode === 'draw' && brush.tool === 'shape-arc' ? pendingShapeDraft : null;
@@ -746,7 +754,9 @@ export default function SequinCanvas({
       activeShapeDraft.m,
       activeShapeDraft.b,
       brush.diameterMm,
-      activeShapeDraft.overlapPercent
+      activeShapeDraft.overlapPercent,
+      activeShapeDraft.bends,
+      selectedBendIndex
     );
     return {
       kind: activeShapeDraft.kind,
@@ -756,7 +766,7 @@ export default function SequinCanvas({
       radiusMm: res.radiusMm,
       arc: res.arc,
     };
-  }, [activeShapeDraft, brush.diameterMm]);
+  }, [activeShapeDraft, brush.diameterMm, selectedBendIndex]);
 
   const nextParallelShapePreview = React.useMemo(() => {
     if (!activeShapeDraft) return null;
@@ -780,15 +790,16 @@ export default function SequinCanvas({
         nextDraft.m,
         nextDraft.b,
         brush.diameterMm,
-        nextDraft.overlapPercent
+        nextDraft.overlapPercent,
+        nextDraft.bends
       ).points,
     };
   }, [activeShapeDraft, brush.diameterMm]);
 
   const alignDraftPreview = React.useMemo(() => {
     if (!activeAlignDraft) return null;
-    return computeAlignedSequinUpdates(sequinsById, activeAlignDraft);
-  }, [activeAlignDraft, sequinsById]);
+    return computeAlignedSequinUpdates(sequinsById, activeAlignDraft, selectedBendIndex);
+  }, [activeAlignDraft, selectedBendIndex, sequinsById]);
 
   const duplicateDraftPreview = React.useMemo(() => {
     if (!activeDuplicateDraft) return null;
@@ -1054,6 +1065,7 @@ export default function SequinCanvas({
   );
 
   const switchShapeDraftKind = useCallback((nextKind: ShapeKind) => {
+    setSelectedBendIndex(0);
     setPendingShapeDraft((prev) => {
       if (!prev || prev.kind === nextKind) return prev;
       if (nextKind === 'circle') {
@@ -1062,13 +1074,13 @@ export default function SequinCanvas({
           if (!solved.isLine && solved.radiusMm <= Math.hypot(prev.b.xMm - prev.a.xMm, prev.b.yMm - prev.a.yMm) * 1.4) {
             const center = { xMm: solved.cx, yMm: solved.cy };
             const rim = { xMm: solved.cx + solved.radiusMm, yMm: solved.cy };
-            return { ...prev, kind: 'circle', a: center, m: midpointMm(center, rim), b: rim };
+            return { ...prev, kind: 'circle', a: center, m: midpointMm(center, rim), b: rim, bends: undefined };
           }
         }
         const center = midpointMm(prev.a, prev.b);
         const radius = Math.max(2.5, Math.hypot(prev.b.xMm - prev.a.xMm, prev.b.yMm - prev.a.yMm) / 2);
         const rim = { xMm: center.xMm + radius, yMm: center.yMm };
-        return { ...prev, kind: 'circle', a: center, m: midpointMm(center, rim), b: rim };
+        return { ...prev, kind: 'circle', a: center, m: midpointMm(center, rim), b: rim, bends: undefined };
       }
 
       let nextA = prev.a;
@@ -1082,11 +1094,32 @@ export default function SequinCanvas({
           nextKind === 'arc' || nextKind === 'curve'
             ? { xMm: prev.a.xMm, yMm: prev.a.yMm - radius }
             : midpointMm(nextA, nextB);
-        return { ...prev, kind: nextKind, a: nextA, m: nextM, b: nextB };
+        return {
+          ...prev,
+          kind: nextKind,
+          a: nextA,
+          m: nextM,
+          b: nextB,
+          bends: nextKind === 'curve' ? [{ xMm: nextM.xMm, yMm: nextM.yMm }] : undefined,
+        };
       }
 
       if (nextKind === 'line') {
-        return { ...prev, kind: 'line', m: midpointMm(nextA, nextB) };
+        return {
+          ...prev,
+          kind: 'line',
+          m: midpointMm(nextA, nextB),
+          bends: undefined,
+          hasManualBend: false,
+        };
+      }
+
+      if (nextKind === 'arc') {
+        const primaryM =
+          prev.bends && prev.bends.length > 0
+            ? { xMm: prev.bends[0].xMm, yMm: prev.bends[0].yMm }
+            : nextM;
+        nextM = primaryM;
       }
 
       // Switching to arc or curve: nudge M slightly if currently collinear so handle visibly bends
@@ -1098,12 +1131,23 @@ export default function SequinCanvas({
         const offset = Math.max(2.5, len * 0.16);
         nextM = { xMm: nextM.xMm - (dy / len) * offset, yMm: nextM.yMm + (dx / len) * offset };
       }
-      return { ...prev, kind: nextKind, m: nextM };
+      return {
+        ...prev,
+        kind: nextKind,
+        m: nextM,
+        bends:
+          nextKind === 'curve'
+            ? prev.bends && prev.bends.length > 0
+              ? prev.bends
+              : [{ xMm: nextM.xMm, yMm: nextM.yMm }]
+            : undefined,
+      };
     });
   }, []);
 
   const switchAlignDraftKind = useCallback(
     (nextKind: ShapeKind) => {
+      setSelectedBendIndex(0);
       setPendingAlignDraft((prev) => {
         if (!prev || prev.kind === nextKind) return prev;
         const items = prev.sequinIds
@@ -1116,6 +1160,78 @@ export default function SequinCanvas({
       });
     },
     [sequinsById]
+  );
+
+  const toggleActiveBendLock = useCallback(
+    (targetIdx?: number) => {
+      const idx = targetIdx ?? selectedBendIndex;
+      if (activeShapeDraft && (activeShapeDraft.kind === 'arc' || activeShapeDraft.kind === 'curve')) {
+        const res = toggleCurveBendLock(activeShapeDraft, idx);
+        setPendingShapeDraft((prev) =>
+          prev
+            ? {
+                ...prev,
+                kind: res.kind,
+                bends: res.bends,
+                m: res.bends[0] ? { xMm: res.bends[0].xMm, yMm: res.bends[0].yMm } : prev.m,
+                hasManualBend: true,
+              }
+            : prev
+        );
+        return;
+      }
+      if (
+        activeAlignDraft &&
+        activeAlignDraft.sequinIds.length >= 3 &&
+        (activeAlignDraft.kind === 'arc' || activeAlignDraft.kind === 'curve')
+      ) {
+        const res = toggleCurveBendLock(activeAlignDraft, idx);
+        setPendingAlignDraft((prev) =>
+          prev
+            ? {
+                ...prev,
+                kind: res.kind,
+                bends: res.bends,
+                m: res.bends[0] ? { xMm: res.bends[0].xMm, yMm: res.bends[0].yMm } : prev.m,
+                hasManualEdit: true,
+              }
+            : prev
+        );
+      }
+    },
+    [activeAlignDraft, activeShapeDraft, selectedBendIndex]
+  );
+
+  const removeActiveBendPoint = useCallback(
+    (targetIdx?: number) => {
+      const removeFromDraft = <
+        T extends { kind: ShapeKind; m: PointMm; bends?: CurveBendPoint[] }
+      >(
+        prev: T | null
+      ): T | null => {
+        if (!prev || prev.kind !== 'curve') return prev;
+        const current = getCurveBends(prev);
+        if (current.length <= 1) return prev;
+        const idx = Math.max(0, Math.min(current.length - 1, targetIdx ?? selectedBendIndex));
+        const nextBends = current.filter((_, i) => i !== idx);
+        setSelectedBendIndex(Math.max(0, Math.min(idx, nextBends.length - 1)));
+        return {
+          ...prev,
+          bends: nextBends,
+          m: { xMm: nextBends[0].xMm, yMm: nextBends[0].yMm },
+        };
+      };
+
+      if (activeShapeDraft) {
+        setPendingShapeDraft((prev) => removeFromDraft(prev));
+      } else if (activeAlignDraft) {
+        setPendingAlignDraft((prev) => {
+          const next = removeFromDraft(prev);
+          return next ? { ...next, hasManualEdit: true } : null;
+        });
+      }
+    },
+    [activeAlignDraft, activeShapeDraft, selectedBendIndex]
   );
 
   const photoCalibrationPreview = React.useMemo(() => {
@@ -1554,15 +1670,34 @@ export default function SequinCanvas({
     const drawControlHandle = (
       ptMm: PointMm,
       handleId: 'a' | 'm' | 'b',
-      variant: 'endpoint' | 'mid' | 'center'
+      variant: 'endpoint' | 'mid' | 'center',
+      opts?: { bendIndex?: number; locked?: boolean; selected?: boolean }
     ) => {
       const hx = panX + ptMm.xMm * pxPerMm;
       const hy = panY + ptMm.yMm * pxPerMm;
-      const isHovered = hoveredHandleRef.current === handleId;
-      const isDragged = draggingHandleRef.current?.handle === handleId;
+      const isHovered =
+        hoveredHandleRef.current?.handle === handleId &&
+        (handleId !== 'm' ||
+          hoveredHandleRef.current?.bendIndex === (opts?.bendIndex ?? 0));
+      const isDragged =
+        draggingHandleRef.current?.handle === handleId &&
+        (handleId !== 'm' ||
+          draggingHandleRef.current?.bendIndex === (opts?.bendIndex ?? 0));
       const radius = variant === 'mid' ? 6.5 : 7.5;
+      const isLocked = Boolean(opts?.locked);
+      const isSelected = Boolean(opts?.selected);
 
       ctx.save();
+      if (isSelected && variant === 'mid') {
+        ctx.beginPath();
+        ctx.arc(hx, hy, radius + 4.5, 0, Math.PI * 2);
+        ctx.strokeStyle = isLocked
+          ? 'rgba(226, 184, 107, 0.88)'
+          : 'rgba(226, 184, 107, 0.42)';
+        ctx.lineWidth = isLocked ? 1.8 : 1.25;
+        ctx.stroke();
+      }
+
       ctx.beginPath();
       if (variant === 'mid') {
         ctx.moveTo(hx, hy - radius);
@@ -1573,10 +1708,10 @@ export default function SequinCanvas({
       } else {
         ctx.arc(hx, hy, radius, 0, Math.PI * 2);
       }
-      ctx.fillStyle = isDragged || isHovered ? '#E2B86B' : '#181B22';
+      ctx.fillStyle = isLocked || isDragged || isHovered ? '#E2B86B' : '#181B22';
       ctx.fill();
       ctx.lineWidth = 2;
-      ctx.strokeStyle = isDragged || isHovered ? '#FFFFFF' : '#E2B86B';
+      ctx.strokeStyle = isDragged || isHovered || isLocked ? '#FFFFFF' : '#E2B86B';
       ctx.stroke();
 
       if (variant === 'center') {
@@ -1588,6 +1723,10 @@ export default function SequinCanvas({
         ctx.moveTo(hx, hy - 3.5);
         ctx.lineTo(hx, hy + 3.5);
         ctx.stroke();
+      } else if (isLocked) {
+        // Crisp inner pin square indicating fixed radius
+        ctx.fillStyle = '#111318';
+        ctx.fillRect(hx - 2.2, hy - 2.2, 4.4, 4.4);
       } else {
         ctx.beginPath();
         ctx.arc(hx, hy, 2, 0, Math.PI * 2);
@@ -1601,7 +1740,8 @@ export default function SequinCanvas({
       kind: ShapeKind,
       a: PointMm,
       m: PointMm,
-      b: PointMm
+      b: PointMm,
+      bends?: CurveBendPoint[]
     ) => {
       ctx.save();
       ctx.setLineDash([6, 4]);
@@ -1615,17 +1755,25 @@ export default function SequinCanvas({
         ctx.moveTo(panX + a.xMm * pxPerMm, panY + a.yMm * pxPerMm);
         ctx.lineTo(panX + b.xMm * pxPerMm, panY + b.yMm * pxPerMm);
       } else if (kind === 'curve') {
-        const solved = solveCurveFromThreePoints(a, m, b);
+        const solved = solveCurveFromPoints(
+          a,
+          bends && bends.length > 0 ? bends : [m],
+          b
+        );
         ctx.moveTo(panX + a.xMm * pxPerMm, panY + a.yMm * pxPerMm);
-        if (solved.isLine) {
+        if (solved.isLine || solved.segments.length === 0) {
           ctx.lineTo(panX + b.xMm * pxPerMm, panY + b.yMm * pxPerMm);
         } else {
-          ctx.quadraticCurveTo(
-            panX + solved.p1.xMm * pxPerMm,
-            panY + solved.p1.yMm * pxPerMm,
-            panX + b.xMm * pxPerMm,
-            panY + b.yMm * pxPerMm
-          );
+          for (const seg of solved.segments) {
+            ctx.bezierCurveTo(
+              panX + seg.p1.xMm * pxPerMm,
+              panY + seg.p1.yMm * pxPerMm,
+              panX + seg.p2.xMm * pxPerMm,
+              panY + seg.p2.yMm * pxPerMm,
+              panX + seg.p3.xMm * pxPerMm,
+              panY + seg.p3.yMm * pxPerMm
+            );
+          }
         }
       } else {
         const solved = solveArcFromThreePoints(a, m, b);
@@ -1707,17 +1855,21 @@ export default function SequinCanvas({
           ctx.moveTo(panX + gd.a.xMm * pxPerMm, panY + gd.a.yMm * pxPerMm);
           ctx.lineTo(panX + gd.b.xMm * pxPerMm, panY + gd.b.yMm * pxPerMm);
         } else if (gd.kind === 'curve') {
-          const solved = solveCurveFromThreePoints(gd.a, gd.m, gd.b);
+          const solved = solveCurveFromPoints(gd.a, getCurveBends(gd), gd.b);
           ctx.moveTo(panX + gd.a.xMm * pxPerMm, panY + gd.a.yMm * pxPerMm);
-          if (solved.isLine) {
+          if (solved.isLine || solved.segments.length === 0) {
             ctx.lineTo(panX + gd.b.xMm * pxPerMm, panY + gd.b.yMm * pxPerMm);
           } else {
-            ctx.quadraticCurveTo(
-              panX + solved.p1.xMm * pxPerMm,
-              panY + solved.p1.yMm * pxPerMm,
-              panX + gd.b.xMm * pxPerMm,
-              panY + gd.b.yMm * pxPerMm
-            );
+            for (const seg of solved.segments) {
+              ctx.bezierCurveTo(
+                panX + seg.p1.xMm * pxPerMm,
+                panY + seg.p1.yMm * pxPerMm,
+                panX + seg.p2.xMm * pxPerMm,
+                panY + seg.p2.yMm * pxPerMm,
+                panX + seg.p3.xMm * pxPerMm,
+                panY + seg.p3.yMm * pxPerMm
+              );
+            }
           }
         } else {
           const solved = solveArcFromThreePoints(gd.a, gd.m, gd.b);
@@ -1756,7 +1908,8 @@ export default function SequinCanvas({
         activeShapeDraft.kind,
         activeShapeDraft.a,
         activeShapeDraft.m,
-        activeShapeDraft.b
+        activeShapeDraft.b,
+        activeShapeDraft.bends
       );
 
       if (activeShapeDraft.kind === 'circle') {
@@ -1830,9 +1983,24 @@ export default function SequinCanvas({
       if (activeShapeDraft.kind === 'circle') {
         drawControlHandle(activeShapeDraft.a, 'a', 'center');
         drawControlHandle(activeShapeDraft.b, 'b', 'endpoint');
+      } else if (activeShapeDraft.kind === 'curve') {
+        drawControlHandle(activeShapeDraft.a, 'a', 'endpoint');
+        const bends = getCurveBends(activeShapeDraft);
+        const clampedSel = Math.max(0, Math.min(bends.length - 1, selectedBendIndex));
+        bends.forEach((bp, i) => {
+          drawControlHandle(bp, 'm', 'mid', {
+            bendIndex: i,
+            locked: Boolean(bp.locked),
+            selected: i === clampedSel,
+          });
+        });
+        drawControlHandle(activeShapeDraft.b, 'b', 'endpoint');
       } else {
         drawControlHandle(activeShapeDraft.a, 'a', 'endpoint');
-        drawControlHandle(activeShapeDraft.m, 'm', 'mid');
+        drawControlHandle(activeShapeDraft.m, 'm', 'mid', {
+          bendIndex: 0,
+          selected: activeShapeDraft.kind === 'arc',
+        });
         drawControlHandle(activeShapeDraft.b, 'b', 'endpoint');
       }
     }
@@ -1869,7 +2037,8 @@ export default function SequinCanvas({
         activeAlignDraft.kind,
         activeAlignDraft.a,
         activeAlignDraft.m,
-        activeAlignDraft.b
+        activeAlignDraft.b,
+        activeAlignDraft.bends
       );
 
       // Render aligned sequins at preview positions
@@ -1899,16 +2068,31 @@ export default function SequinCanvas({
       if (activeAlignDraft.kind === 'circle') {
         drawControlHandle(activeAlignDraft.a, 'a', 'center');
         drawControlHandle(activeAlignDraft.b, 'b', 'endpoint');
+      } else if (activeAlignDraft.kind === 'curve' && activeAlignDraft.sequinIds.length >= 3) {
+        drawControlHandle(activeAlignDraft.a, 'a', 'endpoint');
+        const bends = getCurveBends(activeAlignDraft);
+        const clampedSel = Math.max(0, Math.min(bends.length - 1, selectedBendIndex));
+        bends.forEach((bp, i) => {
+          drawControlHandle(bp, 'm', 'mid', {
+            bendIndex: i,
+            locked: Boolean(bp.locked),
+            selected: i === clampedSel,
+          });
+        });
+        drawControlHandle(activeAlignDraft.b, 'b', 'endpoint');
       } else {
         drawControlHandle(activeAlignDraft.a, 'a', 'endpoint');
         if (activeAlignDraft.sequinIds.length >= 3) {
-          drawControlHandle(activeAlignDraft.m, 'm', 'mid');
+          drawControlHandle(activeAlignDraft.m, 'm', 'mid', {
+            bendIndex: 0,
+            selected: activeAlignDraft.kind === 'arc',
+          });
         }
         drawControlHandle(activeAlignDraft.b, 'b', 'endpoint');
       }
     }
 
-    // Visual grab indicator on any point along active line/arc/curve when hovering
+    // Visual grab / "+" add-bend indicator on any point along active line/arc/curve when hovering
     if (
       !isShowingOriginal &&
       (activeShapeDraft || activeAlignDraft) &&
@@ -1920,12 +2104,22 @@ export default function SequinCanvas({
       const hy = panY + cp.yMm * pxPerMm;
       ctx.save();
       ctx.beginPath();
-      ctx.arc(hx, hy, 5.5, 0, Math.PI * 2);
-      ctx.fillStyle = 'rgba(226, 184, 107, 0.35)';
+      ctx.arc(hx, hy, cp.isAdd ? 7 : 5.5, 0, Math.PI * 2);
+      ctx.fillStyle = cp.isAdd ? 'rgba(24, 27, 34, 0.92)' : 'rgba(226, 184, 107, 0.35)';
       ctx.fill();
       ctx.lineWidth = 1.6;
       ctx.strokeStyle = '#E2B86B';
       ctx.stroke();
+      if (cp.isAdd) {
+        ctx.beginPath();
+        ctx.moveTo(hx - 3.2, hy);
+        ctx.lineTo(hx + 3.2, hy);
+        ctx.moveTo(hx, hy - 3.2);
+        ctx.lineTo(hx, hy + 3.2);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = '#E2B86B';
+        ctx.stroke();
+      }
       ctx.restore();
     }
 
@@ -2292,6 +2486,7 @@ export default function SequinCanvas({
     photoSamplePts,
     photoTargetDiameterMm,
     refImage,
+    selectedBendIndex,
     selectedSequinId,
     sequins,
     sequinsById,
@@ -2421,6 +2616,42 @@ export default function SequinCanvas({
           return;
         }
       }
+
+      if (
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        (e.code === 'KeyL' || e.key.toLowerCase() === 'l')
+      ) {
+        if (
+          (activeShapeDraft &&
+            (activeShapeDraft.kind === 'arc' || activeShapeDraft.kind === 'curve')) ||
+          (activeAlignDraft &&
+            activeAlignDraft.sequinIds.length >= 3 &&
+            (activeAlignDraft.kind === 'arc' || activeAlignDraft.kind === 'curve'))
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          toggleActiveBendLock();
+          return;
+        }
+      }
+
+      if (e.key === 'Delete' || e.key === 'Backspace') {
+        if (
+          (activeShapeDraft &&
+            activeShapeDraft.kind === 'curve' &&
+            getCurveBends(activeShapeDraft).length > 1) ||
+          (activeAlignDraft &&
+            activeAlignDraft.kind === 'curve' &&
+            getCurveBends(activeAlignDraft).length > 1)
+        ) {
+          e.preventDefault();
+          e.stopPropagation();
+          removeActiveBendPoint();
+          return;
+        }
+      }
     };
 
     const onCaptureKeyUp = (e: KeyboardEvent) => {
@@ -2463,7 +2694,9 @@ export default function SequinCanvas({
     pendingAiRegion,
     photoCalibrationPreview,
     photoSamplePts,
+    removeActiveBendPoint,
     stepShapeDraftParallel,
+    toggleActiveBendLock,
   ]);
 
   // Keep canvas & millimeter rulers crisp and clamped when container resizes
@@ -2621,8 +2854,10 @@ export default function SequinCanvas({
     ): {
       mode: 'shape' | 'align';
       handle: 'a' | 'm' | 'b';
+      bendIndex?: number;
       onPathPoint?: PointMm;
       pathT?: number;
+      isAddBend?: boolean;
     } | null => {
       const pxPerMm = getBasePxPerMm() * zoom;
       const rect = containerRef.current?.getBoundingClientRect();
@@ -2633,23 +2868,53 @@ export default function SequinCanvas({
       const tolMm = tol / Math.max(0.1, pxPerMm);
 
       const checkDraft = (
-        draft: { kind: ShapeKind; a: PointMm; m: PointMm; b: PointMm },
-        hasMid: boolean
-      ): { handle: 'a' | 'm' | 'b'; onPathPoint?: PointMm; pathT?: number } | null => {
-        const order: Array<'a' | 'm' | 'b'> =
-          draft.kind === 'circle'
-            ? ['b', 'a']
-            : hasMid
-              ? ['m', 'a', 'b']
-              : ['a', 'b'];
-        for (const h of order) {
+        draft: {
+          kind: ShapeKind;
+          a: PointMm;
+          m: PointMm;
+          b: PointMm;
+          bends?: CurveBendPoint[];
+          hasManualBend?: boolean;
+        },
+        hasMid: boolean,
+        isShapeMode: boolean
+      ): {
+        handle: 'a' | 'm' | 'b';
+        bendIndex?: number;
+        onPathPoint?: PointMm;
+        pathT?: number;
+        isAddBend?: boolean;
+      } | null => {
+        if (draft.kind === 'circle') {
+          for (const h of ['b', 'a'] as const) {
+            const pt = draft[h];
+            const hx = panX + pt.xMm * pxPerMm;
+            const hy = panY + pt.yMm * pxPerMm;
+            if (Math.hypot(sx - hx, sy - hy) <= tol) return { handle: h };
+          }
+          return null;
+        }
+
+        if (hasMid) {
+          const bends = draft.kind === 'curve' ? getCurveBends(draft) : [draft.m];
+          for (let i = 0; i < bends.length; i++) {
+            const pt = bends[i];
+            const hx = panX + pt.xMm * pxPerMm;
+            const hy = panY + pt.yMm * pxPerMm;
+            if (Math.hypot(sx - hx, sy - hy) <= tol) {
+              return { handle: 'm', bendIndex: i };
+            }
+          }
+        }
+
+        for (const h of ['a', 'b'] as const) {
           const pt = draft[h];
           const hx = panX + pt.xMm * pxPerMm;
           const hy = panY + pt.yMm * pxPerMm;
           if (Math.hypot(sx - hx, sy - hy) <= tol) return { handle: h };
         }
 
-        if (hasMid && draft.kind !== 'circle') {
+        if (hasMid) {
           const targetMm = {
             xMm: (sx - panX) / pxPerMm,
             yMm: (sy - panY) / pxPerMm,
@@ -2659,7 +2924,8 @@ export default function SequinCanvas({
             draft.a,
             draft.m,
             draft.b,
-            targetMm
+            targetMm,
+            draft.bends
           );
           if (
             closest &&
@@ -2667,10 +2933,14 @@ export default function SequinCanvas({
             closest.t >= 0.04 &&
             closest.t <= 0.96
           ) {
+            const alreadyBent =
+              draft.kind === 'curve' ||
+              (isShapeMode && draft.kind === 'arc' && Boolean(draft.hasManualBend));
             return {
               handle: 'm',
               onPathPoint: closest.closestMm,
               pathT: closest.t,
+              isAddBend: alreadyBent,
             };
           }
         }
@@ -2678,11 +2948,11 @@ export default function SequinCanvas({
       };
 
       if (activeShapeDraft) {
-        const h = checkDraft(activeShapeDraft, true);
+        const h = checkDraft(activeShapeDraft, true, true);
         if (h) return { mode: 'shape', ...h };
       }
       if (activeAlignDraft) {
-        const h = checkDraft(activeAlignDraft, activeAlignDraft.sequinIds.length >= 3);
+        const h = checkDraft(activeAlignDraft, activeAlignDraft.sequinIds.length >= 3, false);
         if (h) return { mode: 'align', ...h };
       }
       return null;
@@ -2794,23 +3064,115 @@ export default function SequinCanvas({
     if (!e.altKey) {
       const handleHit = hitTestDraftHandle(e.clientX, e.clientY, e.pointerType);
       if (handleHit) {
+        // Double-clicking a bend handle toggles its lock ("Фикс") immediately
+        if (e.detail === 2 && handleHit.handle === 'm' && !handleHit.isAddBend) {
+          const targetIdx = handleHit.bendIndex ?? 0;
+          setSelectedBendIndex(targetIdx);
+          toggleActiveBendLock(targetIdx);
+          return;
+        }
+
+        if (
+          handleHit.isAddBend &&
+          handleHit.onPathPoint &&
+          handleHit.pathT !== undefined
+        ) {
+          const targetDraft =
+            handleHit.mode === 'shape' ? activeShapeDraft : activeAlignDraft;
+          if (targetDraft) {
+            const { bends: nextBends, insertedIndex } = insertCurveBendAtPathT(
+              targetDraft,
+              handleHit.onPathPoint,
+              handleHit.pathT
+            );
+            setSelectedBendIndex(insertedIndex);
+            if (handleHit.mode === 'shape') {
+              setPendingShapeDraft((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      kind: 'curve',
+                      bends: nextBends,
+                      m: { xMm: nextBends[0].xMm, yMm: nextBends[0].yMm },
+                      hasManualBend: true,
+                    }
+                  : prev
+              );
+            } else {
+              setPendingAlignDraft((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      kind: 'curve',
+                      bends: nextBends,
+                      m: { xMm: nextBends[0].xMm, yMm: nextBends[0].yMm },
+                      hasManualEdit: true,
+                    }
+                  : prev
+              );
+            }
+            draggingHandleRef.current = {
+              mode: handleHit.mode,
+              handle: 'm',
+              bendIndex: insertedIndex,
+              pointerType: e.pointerType,
+            };
+            setIsDraggingMove(true);
+            return;
+          }
+        }
+
+        if (handleHit.handle === 'm') {
+          const targetIdx = handleHit.bendIndex ?? 0;
+          const targetDraft =
+            handleHit.mode === 'shape' ? activeShapeDraft : activeAlignDraft;
+          const targetBends = targetDraft ? getCurveBends(targetDraft) : [];
+          setSelectedBendIndex(targetIdx);
+          if (
+            targetDraft?.kind === 'curve' &&
+            targetBends[targetIdx]?.locked &&
+            !handleHit.onPathPoint
+          ) {
+            showCanvasNotice(
+              'Точка зафиксирована — нажмите «Фикс» (L) или дважды кликните по ней для изменения'
+            );
+            return;
+          }
+        }
+
         const promoteToCurve =
           handleHit.pathT !== undefined && Math.abs(handleHit.pathT - 0.5) > 0.14;
         if (handleHit.onPathPoint) {
           const snappedPt = handleHit.onPathPoint;
+          const nextBend: CurveBendPoint = { xMm: snappedPt.xMm, yMm: snappedPt.yMm };
           if (handleHit.mode === 'shape') {
             setPendingShapeDraft((prev) =>
-              prev ? { ...prev, m: snappedPt } : prev
+              prev
+                ? {
+                    ...prev,
+                    m: snappedPt,
+                    bends: prev.kind === 'curve' ? [nextBend] : prev.bends,
+                    hasManualBend: true,
+                  }
+                : prev
             );
           } else {
             setPendingAlignDraft((prev) =>
-              prev ? { ...prev, m: snappedPt } : prev
+              prev
+                ? {
+                    ...prev,
+                    m: snappedPt,
+                    bends: prev.kind === 'curve' ? [nextBend] : prev.bends,
+                  }
+                : prev
             );
           }
         }
+
         draggingHandleRef.current = {
           mode: handleHit.mode,
           handle: handleHit.handle,
+          bendIndex: handleHit.bendIndex ?? 0,
           pointerType: e.pointerType,
           promoteToCurve,
         };
@@ -3049,8 +3411,13 @@ export default function SequinCanvas({
 
     if (!draggingHandleRef.current && !isDrawingRef.current && (activeShapeDraft || activeAlignDraft)) {
       const hit = hitTestDraftHandle(e.clientX, e.clientY, e.pointerType);
-      hoveredHandleRef.current = hit && !hit.onPathPoint ? hit.handle : null;
-      hoveredCurvePointRef.current = hit?.onPathPoint ?? null;
+      hoveredHandleRef.current =
+        hit && !hit.onPathPoint
+          ? { handle: hit.handle, bendIndex: hit.bendIndex }
+          : null;
+      hoveredCurvePointRef.current = hit?.onPathPoint
+        ? { ...hit.onPathPoint, isAdd: hit.isAddBend }
+        : null;
       const nextHover = Boolean(hit);
       if (nextHover !== isHoveringDraftControlRef.current) {
         isHoveringDraftControlRef.current = nextHover;
@@ -3177,11 +3544,20 @@ export default function SequinCanvas({
 
     // Dragging handle on active Shape or Auto-Align draft
     if (draggingHandleRef.current) {
-      const { mode, handle, pointerType, promoteToCurve } = draggingHandleRef.current;
+      const { mode, handle, bendIndex, pointerType, promoteToCurve } = draggingHandleRef.current;
       const rawPt = nextCursorMm;
       const useShift = e.shiftKey || shiftPressedRef.current;
 
-      const updateHandles = <T extends { kind: ShapeKind; a: PointMm; m: PointMm; b: PointMm }>(
+      const updateHandles = <
+        T extends {
+          kind: ShapeKind;
+          a: PointMm;
+          m: PointMm;
+          b: PointMm;
+          bends?: CurveBendPoint[];
+          hasManualBend?: boolean;
+        }
+      >(
         prev: T | null
       ): T | null => {
         if (!prev) return null;
@@ -3204,7 +3580,23 @@ export default function SequinCanvas({
                 ? 'curve'
                 : 'arc'
               : prev.kind;
-          return { ...prev, kind: nextKind, m: rawPt };
+          if (nextKind === 'curve') {
+            const currentBends = getCurveBends(prev).map((bp) => ({ ...bp }));
+            const idx = Math.max(0, Math.min(currentBends.length - 1, bendIndex ?? 0));
+            currentBends[idx] = {
+              ...currentBends[idx],
+              xMm: rawPt.xMm,
+              yMm: rawPt.yMm,
+            };
+            return {
+              ...prev,
+              kind: 'curve',
+              m: { xMm: currentBends[0].xMm, yMm: currentBends[0].yMm },
+              bends: currentBends,
+              hasManualBend: true,
+            };
+          }
+          return { ...prev, kind: nextKind, m: rawPt, hasManualBend: true };
         }
 
         if (handle === 'a') {
@@ -4625,6 +5017,39 @@ export default function SequinCanvas({
             </button>
           )}
 
+          {(activeShapeDraft.kind === 'arc' || activeShapeDraft.kind === 'curve') && (() => {
+            const bends = getCurveBends(activeShapeDraft);
+            const idx = Math.max(0, Math.min(bends.length - 1, selectedBendIndex));
+            const isLocked = Boolean(activeShapeDraft.kind === 'curve' && bends[idx]?.locked);
+            return (
+              <div className="flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => toggleActiveBendLock()}
+                  title="Зафиксировать выбранную точку изгиба и её радиус (клавиша L или двойной клик по точке)"
+                  className={`min-h-[32px] px-2 rounded-lg text-xs flex items-center gap-1 transition-colors whitespace-nowrap ${
+                    isLocked
+                      ? 'bg-[#E2B86B]/20 text-[#E2B86B] border border-[#E2B86B]/55 font-medium'
+                      : 'bg-[#222630] text-[#CBD2DE] hover:text-white'
+                  }`}
+                >
+                  {isLocked ? <Lock className="w-3.5 h-3.5" /> : <Unlock className="w-3.5 h-3.5" />}
+                  <span>{bends.length > 1 ? `Фикс ${idx + 1}/${bends.length}` : 'Фикс'}</span>
+                </button>
+                {activeShapeDraft.kind === 'curve' && bends.length > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => removeActiveBendPoint()}
+                    title="Удалить выбранную точку изгиба (Del)"
+                    className="min-h-[32px] px-1.5 rounded-lg bg-[#222630] hover:bg-rose-500/20 text-[#CBD2DE] hover:text-rose-200 flex items-center transition-colors"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </div>
+            );
+          })()}
+
           <span className="font-mono tabular-nums text-xs text-[#CBD2DE] whitespace-nowrap px-1">
             {shapeDraftPreview.points.length} шт. · шаг {shapeDraftPreview.stepMm.toFixed(1)} мм
             {shapeDraftPreview.radiusMm !== undefined && Number.isFinite(shapeDraftPreview.radiusMm)
@@ -4750,6 +5175,49 @@ export default function SequinCanvas({
               {activeAlignDraft.overlapPercent}%
             </span>
           </div>
+
+          {activeAlignDraft.sequinIds.length >= 3 &&
+            (activeAlignDraft.kind === 'arc' || activeAlignDraft.kind === 'curve') &&
+            (() => {
+              const bends = getCurveBends(activeAlignDraft);
+              const idx = Math.max(0, Math.min(bends.length - 1, selectedBendIndex));
+              const isLocked = Boolean(
+                activeAlignDraft.kind === 'curve' && bends[idx]?.locked
+              );
+              return (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    onClick={() => toggleActiveBendLock()}
+                    title="Зафиксировать выбранную точку изгиба и её радиус (клавиша L или двойной клик по точке)"
+                    className={`min-h-[32px] px-2 rounded-lg text-xs flex items-center gap-1 transition-colors whitespace-nowrap ${
+                      isLocked
+                        ? 'bg-[#E2B86B]/20 text-[#E2B86B] border border-[#E2B86B]/55 font-medium'
+                        : 'bg-[#222630] text-[#CBD2DE] hover:text-white'
+                    }`}
+                  >
+                    {isLocked ? (
+                      <Lock className="w-3.5 h-3.5" />
+                    ) : (
+                      <Unlock className="w-3.5 h-3.5" />
+                    )}
+                    <span>
+                      {bends.length > 1 ? `Фикс ${idx + 1}/${bends.length}` : 'Фикс'}
+                    </span>
+                  </button>
+                  {activeAlignDraft.kind === 'curve' && bends.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={() => removeActiveBendPoint()}
+                      title="Удалить выбранную точку изгиба (Del)"
+                      className="min-h-[32px] px-1.5 rounded-lg bg-[#222630] hover:bg-rose-500/20 text-[#CBD2DE] hover:text-rose-200 flex items-center transition-colors"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
 
           <span className="font-mono tabular-nums text-xs text-[#CBD2DE] whitespace-nowrap px-1">
             Выбрано {activeAlignDraft.sequinIds.length} шт. · шаг{' '}
